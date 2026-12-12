@@ -4548,6 +4548,15 @@ body.wiki-page img.wiki-section-float-img--left {
 .sum-cats { margin-top: 12px; }
 .sum-cats-list { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0; }
 .sum-cat { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px; cursor: pointer; }
+.sum-cats-title { color: #d3b3e7; font-size: 0.95rem; margin: 0 0 8px; }
+.sum-cats-add { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sum-cats-add input {
+    flex: 1 1 220px; padding: 10px 14px; background: rgba(255, 255, 255, 0.05); border: 1px solid #503554;
+    border-radius: 8px; color: #f4f4f4; font-family: 'Spectral', serif; font-size: 0.95rem; outline: none;
+    transition: border-color 0.2s, background 0.2s;
+}
+.sum-cats-add input::placeholder { color: #a08ab0; }
+.sum-cats-add input:focus { border-color: #d3b3e7; background: rgba(255, 255, 255, 0.08); }
 .sum-usage { text-align: center; color: #d8c8e4; font-size: 0.9rem; }
 .sum-usage progress { width: 100%; height: 10px; accent-color: #98e6d6; }
 .sum-usage p { margin: 4px 0 0; }

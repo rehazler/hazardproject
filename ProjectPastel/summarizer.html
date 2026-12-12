@@ -7,7 +7,7 @@
     <meta name="robots" content="noindex">
     <link rel="icon" href="favicon.ico">
     <link href="https://fonts.googleapis.com/css2?family=Spectral:wght@400;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=20261212a">
+    <link rel="stylesheet" href="styles.css?v=20261212b">
 </head>
 <body>
     <div id="navbar-placeholder"></div>
@@ -30,17 +30,20 @@
                     Private notes <span id="sum-ref-status" class="sum-bar-small"></span>
                 </button>
             </div>
-            <details class="sum-cats">
-                <summary>Wiki categories Claude reads and updates <span id="sum-cats-count" class="sum-bar-small"></span></summary>
+            <div class="sum-cats">
+                <p class="sum-cats-title">Wiki categories Claude reads and updates <span id="sum-cats-count" class="sum-bar-small"></span></p>
+                <div class="sum-cats-add">
+                    <input id="sum-cats-new" type="text" placeholder="New category name" aria-label="New category name">
+                    <button id="sum-cats-add" type="button" class="sum-secondary">Add category</button>
+                </div>
                 <div id="sum-cats-list" class="sum-cats-list"></div>
                 <div class="sum-actions">
                     <button id="sum-cats-all" type="button" class="sum-secondary">Select all</button>
                     <button id="sum-cats-none" type="button" class="sum-secondary">None</button>
                 </div>
-                <div class="sum-actions"><input id="sum-cats-new" type="text" placeholder="New category name" aria-label="New category name"><button id="sum-cats-add" type="button" class="sum-secondary">Add category</button></div>
                 <p class="sum-hint">Session recap categories are never included. Claude only proposes changes; nothing is published until you review it.</p>
                 <p id="sum-cats-msg" class="sum-hint" hidden></p>
-            </details>
+            </div>
             <div class="sum-usage" aria-live="polite">
                 <progress id="sum-usage-bar" max="100" value="0"></progress>
                 <p id="sum-usage-text">Checking usage…</p>
