@@ -203,6 +203,33 @@ const API = {
         return count ?? 0;
     },
 
+    // One paged query instead of one request per campaign. Returns { campaign_id: count }.
+    async getEntryCountsByCampaign() {
+        const out = {};
+        for (let from = 0; ; from += 1000) {
+            const { data, error } = await _sb.from('entries')
+                .select('id, categories!inner(campaign_id)')
+                .order('id').range(from, from + 999);
+            if (error) throw error;
+            for (const r of data) { const k = r.categories.campaign_id; out[k] = (out[k] || 0) + 1; }
+            if (data.length < 1000) return out;
+        }
+    },
+
+    // Returns { category_id: count } for one campaign.
+    async getEntryCountsByCategory(campaignId) {
+        const out = {};
+        for (let from = 0; ; from += 1000) {
+            const { data, error } = await _sb.from('entries')
+                .select('id, category_id, categories!inner(campaign_id)')
+                .eq('categories.campaign_id', campaignId)
+                .order('id').range(from, from + 999);
+            if (error) throw error;
+            for (const r of data) out[r.category_id] = (out[r.category_id] || 0) + 1;
+            if (data.length < 1000) return out;
+        }
+    },
+
     async searchEntries(query) {
         const { data, error } = await _sb
             .from('entries')

@@ -846,7 +846,7 @@ const _WIKI_FULL_CHARS = 300000;
         const v = versions.find(x => x.id === $('sum-ref-versions').value);
         if (!v) return;
         $('sum-ref-text').value = v.content;
-        note('sum-ref-msg', 'Version loaded into the editor. Click "Save private notes" to make it current, or "Import into wiki".');
+        note('sum-ref-msg', 'Version loaded into the editor. Click "Save private notes" to make it current.');
     });
 
     // One-time import: an old reference doc becomes wiki page changes plus cleaned private notes.
@@ -1604,6 +1604,21 @@ const _WIKI_FULL_CHARS = 300000;
     });
 
     guarded($('sum-history-open'), openHistory);
+
+    // ── Hidden tools: Import into wiki and Run history ────────────────────────
+    // Hidden by default. Ctrl+Alt+Shift+O on this page shows or hides them, and the
+    // choice is remembered in this browser only. ponytail: hides the buttons only; the
+    // worker still accepts imports from any editor (lock it there if that ever matters).
+    const _TOOLS_KEY = 'ppastel-summarizer-tools';
+    const toolsOn = () => { try { return localStorage.getItem(_TOOLS_KEY) === '1'; } catch { return false; } };
+    const applyTools = () => { const on = toolsOn(); $('sum-ref-import').hidden = !on; $('sum-history-open').hidden = !on; };
+    document.addEventListener('keydown', e => {
+        if (!(e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyO')) return;
+        e.preventDefault();
+        try { localStorage.setItem(_TOOLS_KEY, toolsOn() ? '0' : '1'); } catch { /* private mode */ }
+        applyTools();
+    });
+    applyTools();
     $('sum-history-close').addEventListener('click', () => historyDialog.close());
 
     // ── Finish dialog: nothing is lost by accident ────────────────────────────

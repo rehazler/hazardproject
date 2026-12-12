@@ -42,7 +42,7 @@
                         <button id="sum-cats-all" type="button" class="sum-secondary">Select all</button>
                         <button id="sum-cats-none" type="button" class="sum-secondary">None</button>
                     </span>
-                    <button id="sum-history-open" type="button" class="sum-secondary">Run history</button>
+                    <button id="sum-history-open" type="button" class="sum-secondary" hidden>Run history</button>
                 </div>
                 <p class="sum-hint">Session recap categories are never included. Claude only proposes changes; nothing is published until you review it.</p>
                 <p id="sum-cats-msg" class="sum-hint" hidden></p>
@@ -251,7 +251,7 @@
         </div>
 
         <div id="sum-ref-view-text" class="sum-dialog-view">
-            <p class="sum-hint">Editor-only notes Claude uses alongside the wiki: name pronunciations, misheard names and aliases, table notes. Characters, NPCs and locations live on the wiki pages. To move an old reference doc into the wiki, paste, upload or load it here and click Import into wiki.</p>
+            <p class="sum-hint">Editor-only notes Claude uses alongside the wiki: name pronunciations, misheard names and aliases, table notes. Characters, NPCs and locations live on the wiki pages.</p>
             <div class="sum-dialog-tools">
                 <input id="sum-ref-file" type="file" accept=".txt,.md,text/plain" aria-label="Upload a private notes file">
                 <span class="sum-dialog-versions">
@@ -262,7 +262,7 @@
             <textarea id="sum-ref-text" class="sum-dialog-text" placeholder="No private notes yet. Paste or upload some, or let the first summary create them."></textarea>
             <footer class="sum-dialog-foot">
                 <p id="sum-ref-msg" class="sum-hint" hidden></p>
-                <button id="sum-ref-import" type="button" class="sum-secondary">Import into wiki…</button>
+                <button id="sum-ref-import" type="button" class="sum-secondary" hidden>Import into wiki…</button>
                 <button id="sum-ref-save" type="button">Save private notes</button>
             </footer>
         </div>
@@ -318,6 +318,6 @@
     <script src="scripts/summarizer-edits.js?v=20261213a"></script>
     <script src="scripts/transcript-clean.js?v=20261124b"></script>
     <script src="scripts/wiki-text.js?v=20261212d"></script>
-    <script src="scripts/summarizer.js?v=20261213b"></script>
+    <script src="scripts/summarizer.js?v=20261213c"></script>
 </body>
 </html>

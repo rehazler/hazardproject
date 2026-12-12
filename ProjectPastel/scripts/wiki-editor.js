@@ -3541,6 +3541,9 @@
 
     // ── Drag-and-drop sort helper ─────────────────────────────────────────────
 
+    // The entry being dragged from an entry list, so a category pill can accept it as a move.
+    let _dragEntry = null;   // { id, name, categoryId }
+
     function _setupDragSort(containerEl, itemSelector, onReorder, { horizontal = false } = {}) {
         if (!containerEl) return;
         let dragSrc = null;
@@ -3791,6 +3794,27 @@
             });
             pill.appendChild(settBtn);
 
+            // Drop an entry from the entry list onto this pill to move it into this category.
+            pill.addEventListener('dragover', e => {
+                if (!_dragEntry || _dragEntry.categoryId === cat.id) return;
+                e.preventDefault();
+                pill.classList.add('wiki-dnd-target');
+            });
+            pill.addEventListener('dragleave', () => pill.classList.remove('wiki-dnd-target'));
+            pill.addEventListener('drop', async e => {
+                pill.classList.remove('wiki-dnd-target');
+                if (!_dragEntry || _dragEntry.categoryId === cat.id) return;
+                e.preventDefault();
+                e.stopPropagation();   // not a category reorder
+                const moved = _dragEntry;
+                _dragEntry = null;
+                try {
+                    await API.updateEntry(moved.id, { category_id: cat.id });
+                    setStatus(`Moved “${moved.name}” to ${currentCatName || cat.name}.`);
+                    document.querySelector('#sb-cat-pills .wiki-cat-pill.active')?.click();   // refresh the list it left
+                } catch (err) { setStatus('Move failed: ' + err.message, true); }
+            });
+
             const del = document.createElement('button');
             del.className   = 'wiki-crud-del-inline';
             del.textContent = '✕';
@@ -3925,6 +3949,17 @@
                 ids => Promise.all(ids.map((id, i) => API.updateEntry(id, { sort_order: i })))
                     .catch(e => setStatus('Reorder failed: ' + e.message, true))
             );
+            // Remember the dragged entry, so dropping it on another category's pill moves it there.
+            list.querySelectorAll('li[data-id]').forEach(li => {
+                li.addEventListener('dragstart', () => {
+                    const en = entries.find(x => x.id === li.dataset.id);
+                    _dragEntry = en ? { id: en.id, name: en.name, categoryId } : null;
+                });
+                li.addEventListener('dragend', () => {
+                    _dragEntry = null;
+                    document.querySelectorAll('.wiki-cat-pill.wiki-dnd-target').forEach(p => p.classList.remove('wiki-dnd-target'));
+                });
+            });
         }
     };
 

@@ -170,7 +170,24 @@ window.WikiSB = {
             </div>`;
     }
 
+    // Keeps a freshly rendered view hidden behind the spinner until its images have
+    // loaded (or failed), with a time cap, so the page appears in one piece.
+    // The generation is tracked per element so a nested settle (entry area inside
+    // the campaign view) doesn't cancel the outer one.
+    async function settle(el, capMs = 4000) {
+        const gen = el._settleGen = (el._settleGen || 0) + 1;
+        el.classList.add('wiki-pending');
+        await new Promise(r => setTimeout(r, 0));   // let follow-up renders (e.g. the first category's entries) run
+        const imgs = [...el.querySelectorAll('img')].filter(i => !i.complete && i.loading !== 'lazy');
+        await Promise.race([
+            Promise.all(imgs.map(i => new Promise(r => { i.addEventListener('load', r, { once: true }); i.addEventListener('error', r, { once: true }); }))),
+            new Promise(r => setTimeout(r, capMs)),
+        ]);
+        if (gen === el._settleGen) el.classList.remove('wiki-pending');
+    }
+
     function showError(msg, hint) {
+        container.classList.remove('wiki-pending');   // an error must never stay hidden behind the spinner
         container.innerHTML = `
             <div class="wiki-error">
                 <p>${esc(msg)}</p>
@@ -624,9 +641,12 @@ window.WikiSB = {
         _pushState();
         showLoading('Loading campaigns…');
 
-        let campaigns;
+        let campaigns, counts;
         try {
-            campaigns = await API.getCampaigns();
+            [campaigns, counts] = await Promise.all([
+                API.getCampaigns(),
+                API.getEntryCountsByCampaign().catch(() => null), // non-fatal: no badges
+            ]);
         } catch (e) {
             showError('Could not load campaigns.', e.message);
             return;
@@ -661,6 +681,7 @@ window.WikiSB = {
                                 ${c.description
                                     ? `<span class="quest-desc">${esc(c.description)}</span>`
                                     : ''}
+                                ${counts ? `<span class="wiki-count">${counts[c.id] || 0}${(counts[c.id] || 0) === 1 ? ' entry' : ' entries'}</span>` : ''}
                             </div>
                             <span class="quest-arrow">→</span>
                         </a>
@@ -753,25 +774,8 @@ window.WikiSB = {
             });
         });
 
-        // Lazy-load total entry counts for each campaign card
-        if (campaigns.length > 0) {
-            Promise.all(campaigns.map(async camp => {
-                try {
-                    const count = await API.getCampaignEntryCount(camp.id);
-                    const li = container.querySelector(`#sb-camp-list li[data-id="${camp.id}"]`);
-                    if (!li) return;
-                    const info = li.querySelector('.quest-info');
-                    if (info) {
-                        const badge = document.createElement('span');
-                        badge.className = 'wiki-count';
-                        badge.textContent = count + (count === 1 ? ' entry' : ' entries');
-                        info.appendChild(badge);
-                    }
-                } catch { /* non-fatal */ }
-            }));
-        }
-
         if (WikiSB.onCampaignList) WikiSB.onCampaignList(campaigns);
+        await settle(container);
     }
 
     // ── Campaign view ─────────────────────────────────────────────────────────
@@ -803,6 +807,13 @@ window.WikiSB = {
             return;
         }
 
+        const initialCatId = categories.some(c => c.id === opts.initialCategoryId)
+            ? opts.initialCategoryId : categories[0]?.id;
+        const [catCounts] = await Promise.all([
+            API.getEntryCountsByCategory(campaignId).catch(() => null),          // non-fatal
+            initialCatId ? API.getEntries(initialCatId).catch(() => {}) : null,  // warm cache for showEntries
+        ]);
+
         let html = `
             <div class="wiki-entry-btns">
                 <button id="sb-back-camp" class="wiki-back-btn">← Campaigns</button>
@@ -830,7 +841,7 @@ window.WikiSB = {
                              data-id="${esc(cat.id)}"
                              data-name="${esc(cat.name)}">
                         <span class="wiki-cat-icon${isImgIcon ? ' wiki-cat-icon--img' : ''}">${iconHTML}</span>
-                        <span class="wiki-cat-name">${esc(displayName)}</span>
+                        <span class="wiki-cat-name">${esc(displayName)}${catCounts ? ` <span class="wiki-count">(${catCounts[cat.id] || 0})</span>` : ''}</span>
                      </button>`;
         }
 
@@ -867,17 +878,6 @@ window.WikiSB = {
         } else if (pills.length) {
             pills[0].click();
         }
-
-        // Lazy-load entry counts for category pills
-        Promise.all(categories.map(async cat => {
-            try {
-                const count = await API.getEntryCount(cat.id);
-                const pill  = container.querySelector(`.wiki-cat-pill[data-id="${cat.id}"]`);
-                if (!pill) return;
-                const nameEl = pill.querySelector('.wiki-cat-name');
-                if (nameEl) nameEl.insertAdjacentHTML('beforeend', ` <span class="wiki-count">(${count})</span>`);
-            } catch { /* non-fatal */ }
-        }));
 
         // Campaign-scoped search
         const campSearchEl = container.querySelector('#sb-camp-search');
@@ -963,6 +963,10 @@ window.WikiSB = {
         }
 
         if (WikiSB.onCampaign) WikiSB.onCampaign(campaignId, categories);
+        // opts.hold: an entry opens straight after (deep link), so stay hidden behind the
+        // spinner and let showEntry reveal the page: no flash of the campaign view.
+        if (opts.hold) container.classList.add('wiki-pending');
+        else await settle(container);
     }
 
     // ── Entry list ────────────────────────────────────────────────────────────
@@ -1031,6 +1035,7 @@ window.WikiSB = {
         }
 
         if (WikiSB.onEntries) WikiSB.onEntries(categoryId, entries, area);
+        settle(area);
     }
 
     // ── Entry detail ──────────────────────────────────────────────────────────
@@ -1160,6 +1165,7 @@ window.WikiSB = {
         attachAudio(container);
 
         if (WikiSB.onEntryDetail) WikiSB.onEntryDetail(entry, container);
+        await settle(container);
     }
 
     // ── Deep-link restore ─────────────────────────────────────────────────────
@@ -1187,7 +1193,7 @@ window.WikiSB = {
                         API.getCategories(campaign.id),
                     ]);
                     const cat = categories.find(c => c.id === entry.category_id);
-                    await showCampaign(campaign.id, campaign.name, cat ? { initialCategoryId: cat.id } : {});
+                    await showCampaign(campaign.id, campaign.name, cat ? { initialCategoryId: cat.id, hold: true } : { hold: true });
                     if (cat) WikiSB.state.category = { id: cat.id, name: cat.name };
                     await showEntry(entry.id, entry.name);
                 } catch { await showCampaign(campaign.id, campaign.name); }

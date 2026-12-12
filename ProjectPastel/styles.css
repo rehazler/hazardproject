@@ -367,6 +367,33 @@ body::after {
     box-shadow: 0 0 18px rgba(152, 230, 214, 0.18);
 }
 
+/* Fresh view held behind a spinner until its images are ready (see settle() in supabase-fetch.js) */
+.wiki-pending {
+    position: relative;
+    min-height: 120px;
+}
+
+.wiki-pending > * {
+    visibility: hidden;
+}
+
+.wiki-pending::after {
+    content: '';
+    position: absolute;
+    top: 60px;
+    left: 50%;
+    width: 56px;
+    height: 56px;
+    margin-left: -28px;
+    border-radius: 50%;
+    border: 4px solid rgba(211, 179, 231, 0.15);
+    border-top-color: #d3b3e7;
+    border-right-color: #98e6d6;
+    border-bottom-color: #f3b0c3;
+    animation: wiki-spin 1.1s linear infinite;
+    box-shadow: 0 0 18px rgba(152, 230, 214, 0.18);
+}
+
 @keyframes wiki-spin {
     to { transform: rotate(360deg); }
 }
@@ -3227,6 +3254,7 @@ body.wiki-page img.wiki-section-float-img--left {
 /* ── Drag-and-drop reorder ───────────────────────────────────────────────── */
 
 .wiki-dnd-dragging { opacity: 0.4; cursor: grabbing; }
+.wiki-cat-pill.wiki-dnd-target { outline: 2px dashed #98e6d6; outline-offset: 3px; }
 #sb-camp-list li[data-id],
 #sb-entry-list li[data-id],
 .wiki-cat-pill[data-id] { cursor: grab; }
