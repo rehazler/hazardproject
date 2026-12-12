@@ -626,7 +626,16 @@ const _WIKI_FULL_CHARS = 300000;
         $('sum-ref-versions').dataset.versions = JSON.stringify(versions);
     }
 
-    async function selectCampaign(id) {
+    // The page stays behind the spinner (wiki-pending) until the campaign's notes,
+    // categories and open run are all loaded, so it appears in one piece.
+    // hold: leave it hidden for the caller to reveal (startup also waits for usage).
+    const pageEl = document.querySelector('.sum-page');
+    async function selectCampaign(id, hold = false) {
+        pageEl.classList.add('wiki-pending');
+        try { await loadCampaign(id); }
+        finally { if (!hold) pageEl.classList.remove('wiki-pending'); }
+    }
+    async function loadCampaign(id) {
         const camps = await API.getCampaigns();
         const c = camps.find(x => x.id === id) || camps[0];
         if (!c) { note('sum-input-err', 'Create a campaign in the wiki first.', true); return; }
@@ -638,9 +647,7 @@ const _WIKI_FULL_CHARS = 300000;
         history.replaceState(null, '', url);
 
         note('sum-ref-msg', '');
-        await loadReference();
-        await loadWikiCats();
-        job = await API.getOpenSummaryJob(c.id);
+        [, , job] = await Promise.all([loadReference(), loadWikiCats(), API.getOpenSummaryJob(c.id)]);
         render();
     }
 
@@ -1333,6 +1340,8 @@ const _WIKI_FULL_CHARS = 300000;
     async function openPages() {
         if (pagesDialog.open) return;
         note('sum-pages-msg', '');
+        $('sum-pages-list').innerHTML = '<div class="wiki-loading" style="padding:1.5rem 0"><div class="wiki-spinner"></div></div>';
+        pagesDialog.showModal();
         campEntries = await API.getCampaignEntryNames(campaign.id).catch(() => []);
         await Promise.all((job.page_edits || []).map(async (p, i) => {
             const b = !pageDone(i) && baseOf(p);
@@ -1354,7 +1363,6 @@ const _WIKI_FULL_CHARS = 300000;
         });
         if (checks.length) API.logRunEvent(job.id, 'check', { pages: checks });
         renderPages();
-        pagesDialog.showModal();
     }
     $('sum-pages-open').addEventListener('click', openPages);
     $('sum-pages-close').addEventListener('click', () => pagesDialog.close());
@@ -1532,7 +1540,7 @@ const _WIKI_FULL_CHARS = 300000;
 
     async function openHistory() {
         if (!campaign) return;
-        $('sum-history-list').innerHTML = '<p class="sum-hint">Loading…</p>';
+        $('sum-history-list').innerHTML = '<div class="wiki-loading" style="padding:1.5rem 0"><div class="wiki-spinner"></div></div>';
         historyDialog.showModal();
         try {
             historyRuns = await API.getSummaryRuns(campaign.id, 30);
@@ -1543,7 +1551,7 @@ const _WIKI_FULL_CHARS = 300000;
             return `<details class="sum-question" data-run="${esc(r.id)}"><summary>${esc(new Date(r.created_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}
                 · ${r.kind === 'import' || r.stage === 'import' ? 'Import' : 'Summary'}
                 · ${esc(r.model_choice === 'sonnet' ? 'Sonnet' : 'Opus')}${r.use_fallback ? ' → fallback' : ''}
-                · ${esc(runStatus(r))} · ${esc(runCost(u))}</summary><div class="sum-history-log"><p class="sum-hint">Loading…</p></div></details>`;
+                · ${esc(runStatus(r))} · ${esc(runCost(u))}</summary><div class="sum-history-log"><div class="wiki-loading" style="padding:1.5rem 0"><div class="wiki-spinner"></div></div></div></details>`;
         }).join('') : '<p class="sum-hint">No runs yet.</p>';
     }
 
@@ -1698,7 +1706,7 @@ const _WIKI_FULL_CHARS = 300000;
 
     // ── Start ─────────────────────────────────────────────────────────────────
 
-    refreshUsage();
+    const usageReady = refreshUsage();
     sweepCanceled().catch(e => console.warn('[summarizer] cancel sweep failed', e));
     let startId = new URLSearchParams(location.search).get('campaign');
     try { startId ||= localStorage.getItem(_CAMPAIGN_KEY); } catch { /* private mode */ }
@@ -1707,11 +1715,13 @@ const _WIKI_FULL_CHARS = 300000;
         const radio = m && document.querySelector(`input[name="sum-model"][value="${m}"]`);
         if (radio) radio.checked = true;
     } catch { /* private mode */ }
-    await selectCampaign(startId);
+    await Promise.all([selectCampaign(startId, true), usageReady]);
+    pageEl.classList.remove('wiki-pending');
     if (location.hash === '#reference') openRef();
 })().catch(e => {
     // Never fail silently: show why the page could not start.
     console.error('[summarizer]', e);
+    document.querySelector('.sum-page')?.classList.remove('wiki-pending');   // never hide the error
     const el = document.getElementById('sum-fatal');
     if (el) { el.hidden = false; el.textContent = 'The summarizer could not start: ' + (e.message || e); }
     const u = document.getElementById('sum-usage-text');

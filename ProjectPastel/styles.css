@@ -4638,6 +4638,7 @@ body.wiki-page img.wiki-section-float-img--left {
 .sum-dialog-text:focus { border-color: #d3b3e7; outline: none; }
 .sum-dialog-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .sum-dialog-foot p { margin: 0; }
+#sum-ref-save { margin-left: auto; }   /* stays on the right whether or not Import into wiki shows */
 .sum-tabgroup > h2 { text-align: center; margin: 0 0 4px; }
 
 /* Reference dialog views + finish dialog */
