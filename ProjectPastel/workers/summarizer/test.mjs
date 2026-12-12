@@ -171,3 +171,26 @@ console.log('wiki-text layout ok');
 w = W.applyEdits(tpl, [{ op: 'insert_after', line: 2, end_line: 2, text: '## Description\n- x' }]);
 assert.equal(w.blocks[1].content.items[0].blocks[0].content.blocks[0].type, 'heading_4');
 console.log('wiki-text toggle headings ok');
+// ── Big inputs (summarizer-edits.js) ───────────────────────────────────────
+const SE = createRequire(import.meta.url)('../../scripts/summarizer-edits.js');
+let parts = SE.splitDoc('a1\na2\n\nb1\n\nc1 ' + 'x'.repeat(30), 20);
+assert.ok(parts.every(p => p.length <= 40));
+assert.equal(parts.join('\n\n').replace(/\s+/g, ''), ('a1a2b1c1' + 'x'.repeat(30)));   // nothing lost
+assert.deepEqual(SE.splitDoc('short', 100), ['short']);
+assert.equal(SE.mergeSections(['# A\n- 1\n- 2\n# B\n- 3', '# A\n- 2\n- 4\n# C\n- 5']), '# A\n- 1\n- 2\n- 4\n# B\n- 3\n# C\n- 5');
+assert.equal(SE.mergeSections(['## Pronunciations & Aliases\n- X — y\n## Table Notes', '## Table Notes\n- n']),
+    '## Pronunciations & Aliases\n- X — y\n## Table Notes\n- n');
+const mp = SE.mergePageEdits([
+    [{ page: 'P1', edits: [{ op: 'append', line: 1, text: 'a' }] }, { page: '', new_name: 'Rose', new_category: 'NPCs', new_subtitle: '', edits: [{ op: 'insert_after', line: 0, text: '# D\n- one', reason: 'r' }] }],
+    [{ page: 'P1', edits: [{ op: 'append', line: 2, text: 'b' }] }, { page: '', new_name: 'rose', new_category: '', new_subtitle: 'Officer', edits: [{ op: 'insert_after', line: 0, text: '# D\n- one\n- two' }] }],
+]);
+assert.equal(mp.length, 2);
+assert.equal(mp[0].edits.length, 2);
+assert.equal(mp[1].edits[0].text, '# D\n- one\n- two');
+assert.equal(mp[1].new_subtitle, 'Officer');
+assert.equal(mp[1].new_category, 'NPCs');
+assert.equal(SE.mentioned('Professor Arnav Havelock', 'then havelock said'), true);
+assert.equal(SE.mentioned('Professor Wit', 'a witty remark'), false);
+assert.equal(SE.mentioned('The Doctor', 'then the doctor came'), true);         // only stop words: whole-name match
+assert.equal(SE.mentioned('The Doctor', 'a doctor came'), false);
+console.log('big inputs ok');

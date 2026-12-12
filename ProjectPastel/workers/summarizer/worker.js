@@ -21,6 +21,8 @@
 //   /submit   { stage: 'draft',  model, transcript, notes, wiki, categories, fallback? }
 //             { stage: 'final',  model, transcript, notes, wiki, categories, draft, answers, fallback? }
 //             { stage: 'import', model, doc, wiki, categories, fallback? }
+//             { stage: 'import', model, parts: [{ text, wiki }], categories, fallback? }   (a long doc in parts, one batch request each)
+//             wiki entries may carry omitted: true (listed by name only; their text isn't sent)
 //             wiki: [{ key, name, subtitle, category, text, layout }] (text/layout = scripts/wiki-text.js toLines)
 //             category_props: { categoryName: [property keys of the category's page layout] }
 //             all_categories: every non-recap category name of the campaign (for placing new pages)
@@ -43,6 +45,12 @@ const MODELS = {
     sonnet: { main: 'claude-sonnet-5-5', fallback: 'claude-sonnet-5' },
 };
 const CLAUDE = 'https://api.anthropic.com/v1/messages/batches';
+
+// Output ceiling per request. Batches allow up to 300K output tokens with this beta on these
+// models; thinking counts toward it. Anything else (e.g. the Sonnet 5 fallback) stays at 128K.
+const OUTPUT_300K_BETA = 'output-300k-2026-03-24';
+const OUTPUT_300K_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5']);
+const maxOutput = model => OUTPUT_300K_MODELS.has(model) ? 300000 : 128000;
 const ALLOWED_ORIGINS = ['https://themadhazard.com', 'http://localhost:8000', 'http://127.0.0.1:8000'];
 
 const WEB_MODE = `
@@ -172,12 +180,18 @@ function withLayout(text, layout) {
 // Draft: names only (enough for spellings, cheap). Final/import: full text, numbered per page.
 // ponytail: every page in the chosen categories is sent, ~100-200 tokens each; a campaign with
 // hundreds of pages costs 30-60k input tokens per final pass. Add a relevance filter if that bites.
+// Pages marked omitted (not mentioned in this session / import part, on a big wiki) are listed
+// by name only, so Claude still knows they exist and never creates duplicates of them.
 function wikiBlock(wiki, full) {
     if (!wiki.length) return '<wiki_pages>(no pages yet)</wiki_pages>';
     const head = p => `${p.key} · ${p.name} (${p.category})${p.subtitle ? ' — ' + p.subtitle : ''}`;
-    const body = full
-        ? wiki.map(p => `=== ${head(p)}\n${p.text ? withLayout(p.text, p.layout) : '(page has no text yet)'}`).join('\n\n')
-        : wiki.map(p => '- ' + head(p)).join('\n');
+    if (!full) return `<wiki_pages>\n${wiki.map(p => '- ' + head(p)).join('\n')}\n</wiki_pages>`;
+    const shown = wiki.filter(p => !p.omitted), named = wiki.filter(p => p.omitted);
+    let body = shown.map(p => `=== ${head(p)}\n${p.text ? withLayout(p.text, p.layout) : '(page has no text yet)'}`).join('\n\n');
+    if (named.length) {
+        body += `\n\n=== Other existing pages (not mentioned here, so their text is not included; do not edit them, but never create a duplicate of one):\n`
+            + named.map(p => '- ' + head(p)).join('\n');
+    }
     return `<wiki_pages>\n${body}\n</wiki_pages>`;
 }
 
@@ -256,17 +270,23 @@ function messageParams(body) {
         + 'A new page goes in the existing category that fits it. If none fits, set new_category to a short, plural new category name '
         + '(e.g. "Factions", "Locations", "NPCs") — use the same new name for every page that belongs in it. It is created when the DM publishes.';
     const model = (MODELS[body.model] || MODELS.opus)[body.fallback ? 'fallback' : 'main'];
-    const common = { model, max_tokens: 64000, thinking: { type: 'adaptive' } };
+    const common = { model, max_tokens: maxOutput(model), thinking: { type: 'adaptive' } };
 
     if (body.stage === 'import') {
+        // A long doc arrives in parts (one request each, all in one batch). part = { text, index, count, wiki }.
+        const part = body.part || { text: body.doc, index: 0, count: 1, wiki };
+        const partNote = part.count > 1
+            ? `This is part ${part.index + 1} of ${part.count} of the reference doc. The other parts are imported in parallel and their results are merged with yours, `
+              + 'so handle only the facts in this part (it is fine if another part covers the same page), and put only this part\'s private-notes material in notes_text.\n\n'
+            : '';
         return {
             ...common,
             output_config: { effort: 'high', format: { type: 'json_schema', schema: importSchema() } },
             system: [{ type: 'text', text: IMPORT_PROMPT }],
             messages: [{ role: 'user', content: [
-                { type: 'text', text: `<reference_doc>\n${body.doc.trim()}\n</reference_doc>` },
-                { type: 'text', text: wikiBlock(wiki, true) },
-                { type: 'text', text: `${catLine}\n\nImport the reference doc: return page_edits for the wiki and the cleaned notes_text.\n\n${PAGE_RULES}\n\n${EDIT_RULES}` },
+                { type: 'text', text: `<reference_doc>\n${String(part.text).trim()}\n</reference_doc>` },
+                { type: 'text', text: wikiBlock(Array.isArray(part.wiki) ? part.wiki : wiki, true) },
+                { type: 'text', text: `${catLine}\n\n${partNote}Import the reference doc: return page_edits for the wiki and the cleaned notes_text.\n\n${PAGE_RULES}\n\n${EDIT_RULES}` },
             ] }],
         };
     }
@@ -358,7 +378,8 @@ export default {
 
         if (path === '/submit') {
             if (!['draft', 'final', 'import'].includes(body.stage)) return json({ error: 'Bad stage' }, 400, cors);
-            if (body.stage === 'import' ? !(body.doc || '').trim() : !(body.transcript || '').trim()) {
+            const parts = body.stage === 'import' && Array.isArray(body.parts) ? body.parts.filter(p => String(p?.text || '').trim()) : null;
+            if (body.stage === 'import' ? !(parts?.length || (body.doc || '').trim()) : !(body.transcript || '').trim()) {
                 return json({ error: body.stage === 'import' ? 'The reference doc is empty.' : 'Transcript is empty.' }, 400, cors);
             }
 
@@ -367,10 +388,15 @@ export default {
             catch (err) { return json({ error: err.message }, 500, cors); }
             if (usage.percent >= 100) return json({ error: `Monthly budget used up. Resets ${usage.resetsOn}.` }, 402, cors);
 
+            // One request per import part (custom_id import-0, import-1, ...), else one request.
+            const requests = parts?.length
+                ? parts.map((part, index) => ({ custom_id: `import-${index}`, params: messageParams({ ...body, part: { ...part, index, count: parts.length } }) }))
+                : [{ custom_id: body.stage, params: messageParams(body) }];
+            const big = requests.some(r => r.params.max_tokens > 128000);
             const upstream = await fetch(CLAUDE, {
                 method: 'POST',
-                headers: claudeHeaders,
-                body: JSON.stringify({ requests: [{ custom_id: body.stage, params: messageParams(body) }] }),
+                headers: big ? { ...claudeHeaders, 'anthropic-beta': OUTPUT_300K_BETA } : claudeHeaders,
+                body: JSON.stringify({ requests }),
             });
             return relay(upstream, cors);
         }

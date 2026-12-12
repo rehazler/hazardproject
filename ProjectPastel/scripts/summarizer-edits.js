@@ -60,7 +60,95 @@ const SummarizerEdits = (() => {
         return { text: out.join('\n'), conflicts };
     }
 
-    return { number, apply };
+    // ── Big inputs: split, merge, and keep the wiki context bounded ───────────
+
+    // Splits a long doc into parts of at most ~maxChars, only at blank lines (or, for a
+    // single huge paragraph, at line breaks), so an entry is rarely cut in half.
+    function splitDoc(text, maxChars) {
+        const paras = String(text || '').split(/\n\s*\n/);
+        const parts = [];
+        let cur = '';
+        const push = () => { if (cur.trim()) parts.push(cur.trim()); cur = ''; };
+        for (const p of paras) {
+            const pieces = p.length <= maxChars ? [p] : p.split('\n').reduce((acc, line) => {
+                const last = acc[acc.length - 1];
+                if (last !== undefined && last.length + line.length + 1 <= maxChars) acc[acc.length - 1] = last + '\n' + line;
+                else acc.push(line);
+                return acc;
+            }, []);
+            for (const piece of pieces) {
+                if (cur && cur.length + piece.length + 2 > maxChars) push();
+                cur = cur ? cur + '\n\n' + piece : piece;
+            }
+        }
+        push();
+        return parts.length ? parts : [''];
+    }
+
+    // Merges Markdown texts section by section ("#"/"##" headings): sections with the same
+    // heading are combined in first-seen order, and repeated lines are dropped.
+    function mergeSections(texts) {
+        const order = [], body = new Map();
+        for (const t of texts) {
+            let head = '';
+            for (const raw of String(t || '').split('\n')) {
+                const line = raw.trimEnd();
+                if (/^#{1,6}\s/.test(line.trim())) { head = line.trim(); }
+                if (!body.has(head)) { body.set(head, []); order.push(head); }
+                if (line.trim() === head && head) continue;
+                const lines = body.get(head);
+                if (line.trim() && !lines.some(l => l.trim() === line.trim())) lines.push(line);
+            }
+        }
+        return order.map(h => [h, ...body.get(h)].filter(Boolean).join('\n'))
+            .filter(s => s.trim()).join('\n');
+    }
+
+    // Combines the page_edits of several import parts: edits to the same existing page join
+    // one item (all parts saw the same snapshot, so line numbers agree), and new pages with
+    // the same name (case-insensitive) become one page whose text is merged by section.
+    function mergePageEdits(lists) {
+        const out = [], byPage = new Map(), byNew = new Map();
+        for (const p of lists.flat()) {
+            if (p.page) {
+                if (byPage.has(p.page)) byPage.get(p.page).edits.push(...(p.edits || []));
+                else { const c = { ...p, edits: [...(p.edits || [])] }; byPage.set(p.page, c); out.push(c); }
+                continue;
+            }
+            const key = String(p.new_name || '').trim().toLowerCase();
+            const text = (p.edits || []).map(e => e.text || '').join('\n');
+            if (key && byNew.has(key)) {
+                const c = byNew.get(key);
+                c._texts.push(text);
+                c.new_subtitle ||= p.new_subtitle;
+                c.new_category ||= p.new_category;
+            } else {
+                const c = { ...p, _texts: [text] };
+                if (key) byNew.set(key, c);
+                out.push(c);
+            }
+        }
+        return out.map(c => {
+            if (!c._texts) return c;
+            const { _texts, ...rest } = c;
+            const reason = (c.edits || [])[0]?.reason || 'New page';
+            return { ...rest, edits: [{ op: 'insert_after', line: 0, end_line: 0, text: _texts.length > 1 ? mergeSections(_texts) : _texts[0], reason }] };
+        });
+    }
+
+    // Pages worth sending in full: those whose name (a distinctive word of it) appears in the
+    // haystack (transcript + draft, or an import part). The rest go as names only.
+    const NAME_STOP = new Set(['the', 'professor', 'prof', 'headmaster', 'head', 'lady', 'lord', 'sir', 'doctor', 'captain',
+        'king', 'queen', 'prince', 'princess', 'college', 'house', 'school', 'city', 'town', 'and', 'of']);
+    function mentioned(name, haystack) {
+        const hay = String(haystack || '').toLowerCase();
+        const words = String(name || '').toLowerCase().split(/[^a-z0-9'À-ɏ]+/)
+            .filter(w => w.length >= 3 && !NAME_STOP.has(w));
+        if (!words.length) return hay.includes(String(name || '').toLowerCase().trim());   // e.g. "The Doctor": whole name
+        return words.some(w => new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`).test(hay));
+    }
+
+    return { number, apply, splitDoc, mergeSections, mergePageEdits, mentioned };
 })();
 
 if (typeof module !== 'undefined') module.exports = SummarizerEdits;

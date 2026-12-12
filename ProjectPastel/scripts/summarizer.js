@@ -22,6 +22,9 @@ const SUMMARIZER_WORKER_URL = 'https://voidverse-summarizer.hazardousmadness.wor
 const _POLL_MS = 15 * 1000;
 const _CAMPAIGN_KEY = 'ppastel-summarizer-campaign';
 const _MODEL_KEY = 'ppastel-summarizer-model';
+const _IMPORT_PART_CHARS = 40000;
+// Past this much page text, only pages mentioned in the session or import part are sent in full.
+const _WIKI_FULL_CHARS = 300000;
 
 (async function () {
     await auth.init();
@@ -133,6 +136,14 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         }).catch(e => { $('sum-usage-text').textContent = 'Usage unavailable: ' + e.message; });
     }
 
+    function boundPages(pages, haystack) {
+        if (pages.reduce((n, p) => n + p.text.length, 0) <= _WIKI_FULL_CHARS) return pages;
+        return pages.map(p => SummarizerEdits.mentioned(p.name, haystack) ? p : { ...p, omitted: true });
+    }
+    const toWire = pages => pages.map(({ key, name, subtitle, category, text, layout, omitted }) => omitted
+        ? { key, name, subtitle, category, omitted: true, text: '', layout: [] }
+        : { key, name, subtitle, category, text, layout });
+
     // Submits one stage as a batch. `from` is the state the job must still be in:
     // claiming it first means a second tab (or double click) can never submit
     // the same stage twice and double-bill.
@@ -144,16 +155,19 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         try {
             const imp = stage === 'import';
             const [ref, ctx] = await Promise.all([API.getCampaignReference(campaign.id), wikiContext()]);
+            // Pages keep their real text in wiki_base even when omitted from the request (stale check).
+            const pages = stage === 'final' ? boundPages(ctx.pages, job.transcript + '\n' + (extra?.draft || job.draft || '')) : ctx.pages;
+            const docParts = imp ? SummarizerEdits.splitDoc(job.reference_base, _IMPORT_PART_CHARS) : null;
             const batch = await (await call('/submit', {
-                stage, transcript: job.transcript, notes: ref.content, doc: imp ? job.reference_base : undefined,
-                wiki: ctx.pages.map(({ key, name, subtitle, category, text, layout }) => ({ key, name, subtitle, category, text, layout })),
+                stage, transcript: job.transcript, notes: ref.content,
+                ...(imp ? { parts: docParts.map(text => ({ text, wiki: toWire(boundPages(ctx.pages, text)) })) } : { wiki: toWire(pages) }),
                 categories: ctx.categories, category_props: ctx.category_props, all_categories: ctx.all_categories, model: job.model_choice, fallback: job.use_fallback, ...extra,
             })).json();
             // reference_base / wiki_base = the exact text the final (or import) pass numbered; its line edits refer to it.
             job = await API.updateSummaryJob(job.id, {
                 status: 'running', batch_id: batch.id,
                 reference_base: imp ? job.reference_base : ref.content.trim(),
-                ...(stage === 'draft' ? {} : { wiki_base: ctx.pages }),
+                ...(stage === 'draft' ? {} : { wiki_base: pages }),
             });
         } catch (e) {
             job = await API.updateSummaryJob(job.id, { status: 'error', error: e.message });
@@ -208,9 +222,11 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         } finally { polling = false; }
     }
 
-    async function fetchResult(batchId) {
-        const line = (await (await call('/results', { batch_id: batchId })).text()).trim().split('\n')[0];
-        return JSON.parse(line).result;
+    // Every result line, in part order (import-0, import-1, ...).
+    async function fetchResults(batchId) {
+        const num = o => +(/-(\d+)$/.exec(o.custom_id || '')?.[1] || 0);
+        return (await (await call('/results', { batch_id: batchId })).text()).split('\n').filter(l => l.trim())
+            .map(l => JSON.parse(l)).sort((a, b) => num(a) - num(b)).map(o => o.result);
     }
 
     // Logs usage for a succeeded result. message_id makes repeats a no-op.
@@ -222,7 +238,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     }
 
     async function processBatch(j) {
-        try { return await handleResult(j, await fetchResult(j.batch_id)); }
+        try { return await handleResult(j, await fetchResults(j.batch_id)); }
         catch (e) {
             // Couldn't read results: release the claim so the next check retries.
             await API.updateSummaryJob(j.id, { status: 'running' });
@@ -242,8 +258,10 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     }
 
     // Turns a batch result into the job's next state.
-    async function handleResult(j, result) {
+    async function handleResult(j, results) {
         const fail = error => API.updateSummaryJob(j.id, { status: 'error', error });
+        if (j.stage === 'import') return handleImport(j, results, fail);
+        const result = results[0];
         if (result.type !== 'succeeded') {
             return fail(result.type === 'errored'
                 ? friendly(result.error?.error?.message || result.error?.message || 'Claude returned an error.')
@@ -260,10 +278,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                 error: 'Claude declined to process this transcript. "Try again" will retry on a different Claude model.',
             });
         }
-        if (msg.stop_reason === 'max_tokens') return fail(isImport(j)
-            ? 'The doc was too long to import in one run. Import it in parts: in Private notes, paste one section, import and publish it, '
-              + 'then the next. Each part\'s cleaned notes replace the previous part\'s, so copy the earlier notes into the box before saving.'
-            : 'Output hit the length limit before finishing. Try splitting the transcript into parts.');
+        if (msg.stop_reason === 'max_tokens') return fail('Output hit the length limit before finishing. Try splitting the transcript into parts.');
 
         let data;
         try { data = JSON.parse(msg.content.filter(b => b.type === 'text').map(b => b.text).join('')); }
@@ -284,25 +299,53 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             }
             return next;
         }
-        if (j.stage === 'import') {
-            // The cleaned notes become one change that replaces the whole old doc, so the
-            // usual private notes review (tick / edit / save / skip) handles them.
-            const base = j.reference_base || '', notes = (data.notes_text || '').trim();
-            const reason = 'Cleaned private notes from the import (replaces the old doc)';
-            const n = base ? base.split('\n').length : 0;
-            return API.updateSummaryJob(j.id, {
-                stage: 'review', status: 'ready', page_edits: mergePages(data.page_edits), wiki_applied: {},
-                reference_edits: !notes || notes === base ? []
-                    : [n ? { op: 'replace', line: 1, end_line: n, text: notes, reason } : { op: 'insert_after', line: 0, end_line: 0, text: notes, reason }],
-                reference_proposed: null,
-            });
-        }
         return API.updateSummaryJob(j.id, {
             stage: 'review', status: 'ready',
             // reference_edits: a final batch submitted by the previous worker version, still running at deploy.
             summary_edits: data.summary_edits || [], reference_edits: data.notes_edits || data.reference_edits || [],
             page_edits: mergePages(data.page_edits), wiki_applied: {},
             final_md: null, reference_proposed: null,
+        });
+    }
+
+    // An import is one request per doc part; all parts are merged into one review.
+    async function handleImport(j, results, fail) {
+        for (const r of results) await logResult(j.stage, r);
+        const n = results.length, label = k => n > 1 ? ` (part ${k + 1} of ${n})` : '';
+        for (const [k, r] of results.entries()) {
+            if (r.type !== 'succeeded') {
+                return fail((r.type === 'errored'
+                    ? friendly(r.error?.error?.message || r.error?.message || 'Claude returned an error.')
+                    : `The request ${r.type} before Claude finished. Try again.`) + label(k));
+            }
+        }
+        if (results.some(r => r.message.stop_reason === 'refusal')) {
+            if (j.use_fallback) return fail('Both the main and the fallback model declined this transcript.');
+            return API.updateSummaryJob(j.id, {
+                status: 'error', use_fallback: true,
+                error: 'Claude declined to process this transcript. "Try again" will retry on a different Claude model.',
+            });
+        }
+        const big = results.findIndex(r => r.message.stop_reason === 'max_tokens');
+        if (big >= 0) return fail(`${n > 1 ? `Part ${big + 1} of ${n} of the doc` : 'The doc'} was still too long for one run. `
+            + 'Split that part of the doc into smaller pieces (blank lines between entries help), then import again.');
+        const datas = [];
+        for (const [k, r] of results.entries()) {
+            try { datas.push(JSON.parse(r.message.content.filter(b => b.type === 'text').map(b => b.text).join(''))); }
+            catch { return fail('Claude returned an unreadable result. Try again.' + label(k)); }
+        }
+        const page_edits = SummarizerEdits.mergePageEdits(datas.map(d => d.page_edits || []));
+        const notes = SummarizerEdits.mergeSections(datas.map(d => d.notes_text || '')).trim();
+        // The cleaned notes become one change that replaces the whole old doc, so the
+        // usual private notes review (tick / edit / save / skip) handles them.
+        const base = j.reference_base || '';
+        const reason = 'Cleaned private notes from the import (replaces the old doc)';
+        const lines = base ? base.split('\n').length : 0;
+        return API.updateSummaryJob(j.id, {
+            stage: 'review', status: 'ready', page_edits, wiki_applied: {},
+            reference_edits: !notes || notes === base ? []
+                : [lines ? { op: 'replace', line: 1, end_line: lines, text: notes, reason } : { op: 'insert_after', line: 0, end_line: 0, text: notes, reason }],
+            reference_proposed: null,
         });
     }
 
@@ -338,7 +381,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             $('sum-error-text').textContent = job.error || 'Unknown error.';
             show('error');
         } else if (['running', 'submitting', 'processing', 'new'].includes(job.status)) {
-            $('sum-wait-title').textContent = job.stage === 'import' ? 'Importing the reference doc…'
+            const parts = job.stage === 'import' ? SummarizerEdits.splitDoc(job.reference_base || '', _IMPORT_PART_CHARS).length : 0;
+            $('sum-wait-title').textContent = job.stage === 'import' ? (parts > 1 ? `Importing the reference doc (${parts} parts, run together)…` : 'Importing the reference doc…')
                 : job.stage === 'draft' ? 'Summarization in progress…' : 'Applying your answers…';
             $('sum-wait-status').textContent = 'Checking…';
             show('wait');
@@ -884,7 +928,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         for (const j of await API.getCanceledSummaryJobs()) {
             const batch = await (await call('/status', { batch_id: j.batch_id })).json();
             if (batch.processing_status !== 'ended') continue;
-            await logResult(j.stage, await fetchResult(j.batch_id));
+            for (const r of await fetchResults(j.batch_id)) await logResult(j.stage, r);
             await API.updateSummaryJob(j.id, { status: 'closed' });
         }
     }
