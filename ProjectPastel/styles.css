@@ -4549,6 +4549,7 @@ body.wiki-page img.wiki-section-float-img--left {
 .sum-cats-list { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0; }
 .sum-cat { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px; cursor: pointer; }
 .sum-cats-title { color: #d3b3e7; font-size: 0.95rem; margin: 0 0 8px; }
+.sum-cats-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .sum-cats-add { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .sum-cats-add input {
     flex: 1 1 220px; padding: 10px 14px; background: rgba(255, 255, 255, 0.05); border: 1px solid #503554;
