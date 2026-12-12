@@ -106,10 +106,11 @@ const WikiText = (() => {
 
     const within = (where, label) => where ? `${where} › ${label}` : label;
 
-    function collect(arr, out, where = '') {
+    // tlvl: heading level of the toggle this array sits in (0 = not in a toggle).
+    function collect(arr, out, where = '', tlvl = 0) {
         arr.forEach(blk => {
             const c = blk?.content || {};
-            const add = (kind, line, extra) => out.push({ kind, arr, blk, line, rich: false, ro: false, where, ...extra });
+            const add = (kind, line, extra) => out.push({ kind, arr, blk, line, rich: false, ro: false, where, tlvl, ...extra });
             switch (blk?.type) {
                 case 'heading_2': case 'heading_3': case 'heading_4':
                     add('heading', HEAD(blk) + htmlToText(c.html), { rich: isRich(c.html) }); break;
@@ -135,7 +136,7 @@ const WikiText = (() => {
                     } else if (typeof h === 'string' && h) {
                         add('toggle', '# ' + title, { ro: true });   // legacy string heading: read-only
                     }
-                    if (!empty && Array.isArray(c.blocks)) collect(c.blocks, out, within(where, `toggle “${title}”`));
+                    if (!empty && Array.isArray(c.blocks)) collect(c.blocks, out, within(where, `toggle “${title}”`), Number(h?.level) || 2);
                     break;                                                    // legacy string body: no lines
                 }
                 case 'columns': {
@@ -145,7 +146,7 @@ const WikiText = (() => {
                     items.forEach((item, k) => {
                         const inner = Array.isArray(item) ? item : item?.blocks;
                         const size = widths.every(w => w === widest) ? '' : widths[k] === widest ? ', main' : ', narrow side column';
-                        if (Array.isArray(inner)) collect(inner, out, within(where, `column ${k + 1} of ${items.length}${size}`));
+                        if (Array.isArray(inner)) collect(inner, out, within(where, `column ${k + 1} of ${items.length}${size}`), tlvl);
                     });
                     break;
                 }
@@ -200,6 +201,10 @@ const WikiText = (() => {
     }
 
     // One block per line (a plain line is its own paragraph), adjacent bullets merged into one list.
+    // Headings placed inside a toggle sit below the toggle's own heading level.
+    const demote = (blocks, tlvl) => !tlvl ? blocks : blocks.map(b => b.type.startsWith('heading_') && Number(b.type.slice(8)) <= tlvl
+        ? { ...b, type: 'heading_' + Math.min(4, tlvl + 1) } : b);
+
     function linesToBlocks(lines) {
         const out = [];
         for (const b of lines.flatMap(l => mdToBlocks(l))) {
@@ -219,37 +224,59 @@ const WikiText = (() => {
         const conflicts = [];
         const inRange = x => Number.isInteger(x) && x >= 1 && x <= n;
 
-        // Pass 1: validate (same ownership rules as summarizer-edits.js).
+        // Pass 1: validate (same ownership rules as summarizer-edits.js). Every refused edit gets a
+        // reason the review shows; prose aimed at a property line is moved to the end of the main text.
         const ok = [];
+        const reasons = {};              // edit index -> why it can't be placed
+        const moved = {};                // edit index -> line it will actually be inserted after
+        const isProse = t => !String(t ?? '').split('\n').filter(l => l.trim()).every(l => /^[^:]+:/.test(l));
+        // Last line of the page's main text: not a property, not in a narrow side column.
+        let mainEnd = 0;
+        units.forEach((u, i) => { if (u.kind !== 'prop' && !/narrow side column/.test(u.where)) mainEnd = i + 1; });
         (edits || []).forEach((e, idx) => {
             if (e.op === 'replace' && !String(e.text ?? '').trim()) e = { ...e, op: 'delete' };   // no empty lines left behind
             const a = e.line, b = Math.max(e.end_line || e.line, e.line);
-            const bad = () => conflicts.push(idx);
+            const bad = why => { conflicts.push(idx); reasons[idx] = why; };
             if (e.op === 'replace' || e.op === 'delete') {
-                if (!inRange(a) || !inRange(b)) return bad();
+                if (!inRange(a) || !inRange(b)) return bad(`line ${inRange(a) ? b : a} doesn't exist on this page`);
                 const first = units[a - 1];
+                let mixed = false;
                 for (let i = a; i <= b; i++) {
                     const u = units[i - 1];
-                    if (owner[i] !== -1 || appended.has(i) || u.ro) return bad();
-                    if (u.kind !== first.kind || u.arr !== first.arr) return bad();
-                    if ((u.kind === 'item' || u.kind === 'prop') && u.blk !== first.blk) return bad();
+                    if (owner[i] !== -1 || appended.has(i)) return bad(`line ${i} is already changed by another change`);
+                    if (u.ro) return bad(`line ${i} is an old-style toggle heading and can't be edited here`);
+                    if (u.kind === 'prop' || first.kind === 'prop') {
+                        if (u.blk !== first.blk || u.kind !== first.kind) return bad('it mixes property lines with other lines');
+                    } else if (u.kind === 'toggle' || first.kind === 'toggle') {
+                        if (i > a) return bad('it covers a toggle heading together with other lines');
+                    } else if (u.arr !== first.arr) {
+                        return bad('it spans different parts of the page (e.g. two columns, or a toggle and the page)');
+                    } else if (u.kind !== first.kind || (u.kind === 'item' && u.blk !== first.blk)) mixed = true;
                 }
-                if (e.op === 'delete' && first.kind === 'toggle') return bad();   // would drop the toggle's body
+                if (e.op === 'delete' && first.kind === 'toggle') return bad('it would delete a whole toggle and everything in it');
                 if (first.kind === 'toggle' && /\n/.test(String(e.text ?? '').trim())
-                    && !Array.isArray(first.blk.content.blocks) && first.blk.content.body) return bad();   // legacy body would vanish
-                if (e.op === 'replace' && first.kind === 'prop' && /\n/.test(String(e.text ?? '').trim())) return bad();
+                    && !Array.isArray(first.blk.content.blocks) && first.blk.content.body) return bad('the toggle has old-style text that would be lost');
+                if (e.op === 'replace' && first.kind === 'prop' && /\n/.test(String(e.text ?? '').trim())) return bad('a property value must be a single line');
                 for (let i = a; i <= b; i++) owner[i] = idx;
+                if (mixed) e = { ...e, mixed: true };
             } else if (e.op === 'append') {
-                if (!inRange(a) || owner[a] !== -1 || units[a - 1].ro) return bad();
+                if (!inRange(a)) return bad(`line ${a} doesn't exist on this page`);
+                if (owner[a] !== -1) return bad(`line ${a} is already changed by another change`);
+                if (units[a - 1].ro) return bad(`line ${a} is an old-style toggle heading and can't be edited here`);
                 appended.add(a);
             } else if (e.op === 'insert_after') {
-                if (!(a === 0 || inRange(a))) return bad();
+                if (!(a === 0 || inRange(a))) return bad(`line ${a} doesn't exist on this page`);
                 if (a > 0) {
                     const u = units[a - 1];
-                    if (u.kind === 'prop' && !String(e.text ?? '').split('\n').filter(l => l.trim()).every(l => /^[^:]+:/.test(l))) return bad();
-                    if (u.kind === 'toggle' && !Array.isArray(u.blk.content.blocks) && u.blk.content.body) return bad();
+                    if (u.kind === 'prop' && isProse(e.text)) {
+                        if (!mainEnd) return bad('text can\'t go after a property line, and this page has no main text area to put it in');
+                        e = { ...e, line: mainEnd, end_line: mainEnd };
+                        moved[idx] = mainEnd;
+                    }
+                    const t = units[e.line - 1];
+                    if (t.kind === 'toggle' && !Array.isArray(t.blk.content.blocks) && t.blk.content.body) return bad('the toggle has old-style text, so nothing can be added inside it');
                 }
-            } else return bad();
+            } else return bad(`unknown change type "${e.op}"`);
             ok.push(e);
         });
 
@@ -290,15 +317,21 @@ const WikiText = (() => {
                 const c = u.blk.content;
                 if (!Array.isArray(c.blocks)) c.blocks = [];
                 touched.add(c.blocks);
-                return push(prepend, c.blocks, linesToBlocks(lines));
+                return push(prepend, c.blocks, demote(linesToBlocks(lines), Number(c.heading?.level) || 2));
             }
             touched.add(u.arr);
-            push(afterBlk, u.blk, linesToBlocks(lines));
+            push(afterBlk, u.blk, demote(linesToBlocks(lines), u.tlvl));
         };
 
         for (const e of ok) {
             const a = e.line, b = Math.max(e.end_line || e.line, e.line);
-            if (e.op === 'replace') {
+            if (e.op === 'replace' && e.mixed) {
+                // Lines of different kinds (e.g. a heading and paragraphs): replace them all with new blocks.
+                for (let i = a; i <= b; i++) dropUnit(units[i - 1]);
+                const u = units[a - 1];
+                touched.add(u.arr);
+                push(afterBlk, u.blk, demote(linesToBlocks(String(e.text ?? '').split('\n').map(l => l.trim()).filter(Boolean)), u.tlvl));
+            } else if (e.op === 'replace') {
                 const u = units[a - 1];
                 const [firstLine, ...rest] = String(e.text ?? '').split('\n');
                 setText(u, firstLine);
@@ -352,7 +385,7 @@ const WikiText = (() => {
             sweep(root);
         }
 
-        return { blocks: root, conflicts };
+        return { blocks: root, conflicts, reasons, moved };
     }
 
     // ── New page from a category's existing layout ───────────────────────────

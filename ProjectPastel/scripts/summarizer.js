@@ -950,16 +950,19 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     function lineRange(text, a, b) { return text.split('\n').slice(a - 1, b).join('\n'); }
 
     // rich: line numbers whose formatting (links, colour...) a replace would lose.
-    function renderEditList(listId, countId, base, edits, kind, rich = []) {
+    function renderEditList(listId, countId, base, edits, kind, rich = [], check = null) {
         // Edits that can't apply even when all are selected (bad line numbers / overlaps) are flagged.
-        const { conflicts } = SummarizerEdits.apply(base, edits);
+        const conflicts = check ? check.conflicts : SummarizerEdits.apply(base, edits).conflicts;
+        const nLines = base ? base.split('\n').length : 0;
         if (countId) $(countId).textContent = edits.length;
         $(listId).innerHTML = edits.length ? edits.map((e, i) => {
             const bad = conflicts.includes(i);
             const last = Math.max(e.end_line || e.line, e.line);
             const lossy = e.op === 'replace' && rich.some(n => n >= e.line && n <= last);
             const where = e.op === 'insert_after'
-                ? (e.line === 0 ? 'at the top' : `after line ${e.line}`)
+                ? (kind.startsWith('page-')
+                    ? `after line <input type="number" class="sum-edit-line" data-kind="${kind}" data-i="${i}" min="0" max="${nLines}" value="${e.line}">`
+                    : e.line === 0 ? 'at the top' : `after line ${e.line}`)
                 : e.line === last ? `line ${e.line}` : `lines ${e.line}–${last}`;
             let old = '', ctx = '';
             if (e.op === 'replace' || e.op === 'delete') old = lineRange(base, e.line, last);
@@ -968,7 +971,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             return `<label class="sum-diff-item${bad ? ' is-conflict' : ''}">
                 <input type="checkbox" data-kind="${kind}" data-i="${i}" ${bad ? 'disabled' : 'checked'}>
                 <span class="sum-diff-body">
-                    <span class="sum-diff-meta">${OP_LABEL[e.op] || esc(e.op)} · ${where}${bad ? ' · can\'t apply (overlaps another change or bad line number) — fix by hand after applying' : ''}${lossy ? ' · links or formatting on this line will be lost' : ''}</span>
+                    <span class="sum-diff-meta">#${i + 1} · ${OP_LABEL[e.op] || esc(e.op)} · ${where}${bad ? (check ? ` · can't place: ${esc(check.reasons[i])} — untick it, or change its line number` : ' · can\'t apply (overlaps another change or bad line number) — fix by hand after applying') : ''}${check?.moved?.[i] ? ` · will go after line ${check.moved[i]} (end of the main text), not after a property line` : ''}${lossy ? ' · links or formatting on this line will be lost' : ''}</span>
                     <span class="sum-diff-reason">${esc(e.reason)}</span>
                     ${ctx ? `<pre class="sum-diff-ctx">${esc(ctx)}</pre>` : ''}
                     ${old ? `<pre class="sum-diff-old">${esc(old)}</pre>` : ''}
@@ -1007,6 +1010,23 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         const key = editsKey(ta.dataset.kind);
         editsOf(ta.dataset.kind)[Number(ta.dataset.i)].text = ta.value;
         saveLater(key);
+    });
+
+    // Clicking the line-number box must not tick/untick the checkbox in the same label.
+    document.addEventListener('click', e => { if (e.target.closest?.('.sum-edit-line')) e.preventDefault(); });
+    document.addEventListener('change', e => {
+        const inp = e.target.closest?.('.sum-edit-line');
+        if (!inp || !job) return;
+        const i = Number(inp.dataset.kind.slice(5)), n = Number(inp.dataset.i);
+        const p = job.page_edits[i], b = baseOf(p);
+        const max = b && b.text ? b.text.split('\n').length : 0;
+        const v = Math.min(max, Math.max(0, Math.round(Number(inp.value)) || 0));
+        p.edits[n].line = p.edits[n].end_line = v;
+        saveLater('page_edits');
+        const list = $(`sum-page-edits-${i}`);
+        const off = [...list.querySelectorAll('input[type="checkbox"]:not(:checked)')].map(cb => cb.dataset.i);
+        renderPageEdits(i);
+        off.forEach(k => { const cb = list.querySelector(`input[type="checkbox"][data-i="${k}"]:not(:disabled)`); if (cb) cb.checked = false; });
     });
 
     function renderDiff() {
@@ -1181,6 +1201,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     let campEntries = [];   // every entry in the campaign: duplicate check + "merge into"
 
     const baseOf = p => (job.wiki_base || []).find(b => b.key === p.page);
+    const pageLive = {};   // i -> { rows, stale }: live block rows of the page, fetched when the dialog opens
     const pageDone = i => job.wiki_applied?.[i];
     const pagesPending = () => !!job && job.stage === 'review' && (job.page_edits || []).some((_, i) => !pageDone(i));
 
@@ -1221,9 +1242,10 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                     `<option value="${e.id}"${dup?.id === e.id ? ' selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
                 <p class="login-error sum-np-dup"${dup ? '' : ' hidden'}>A page with this name already exists, so merging into it is selected. Pick "No" to create a separate page anyway.</p>`;
         }
+        const stale = pageLive[i]?.stale;
         const lines = b ? (b.text ? b.text.split('\n').length : 0) : null;
         return `<div class="sum-question" data-card="${i}">
-            <h3>${title}</h3>${fields}
+            <h3>${title}</h3>${stale ? '<p class="login-error">This page was edited in the wiki after the run, so these line numbers no longer match. Make the changes by hand in the wiki (the text is below), then skip this page.</p>' : ''}${fields}
             <div id="sum-page-edits-${i}" class="sum-diff-list"></div>
             ${b ? `<div class="sum-actions">
                 <label class="sum-hint">Add a line after line <input type="number" class="sum-add-at" min="0" max="${lines}" value="${lines}"></label>
@@ -1238,7 +1260,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
     function renderPageEdits(i) {
         const p = job.page_edits[i], b = baseOf(p);
-        renderEditList(`sum-page-edits-${i}`, null, b ? b.text : '', p.edits, `page-${i}`, b?.rich || []);
+        renderEditList(`sum-page-edits-${i}`, null, b ? b.text : '', p.edits, `page-${i}`, b?.rich || [],
+            pageLive[i] && !pageLive[i].stale ? WikiText.applyEdits(pageLive[i].rows, p.edits) : null);
     }
 
     function renderPages() {
@@ -1251,6 +1274,15 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         if (pagesDialog.open) return;
         note('sum-pages-msg', '');
         campEntries = await API.getCampaignEntryNames(campaign.id).catch(() => []);
+        await Promise.all((job.page_edits || []).map(async (p, i) => {
+            const b = !pageDone(i) && baseOf(p);
+            delete pageLive[i];
+            if (!b) return;
+            try {
+                const rows = await API.getEntryBlockRows(b.id);
+                pageLive[i] = { rows, stale: WikiText.toLines(rows).text !== b.text };
+            } catch { /* no live data: plain-text check */ }
+        }));
         renderPages();
         pagesDialog.showModal();
     }
@@ -1288,18 +1320,23 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         const p = job.page_edits[i];
         const card = $('sum-pages-list').querySelector(`[data-card="${i}"]`);
         if (p.written_to) { await markPage(i, 'published'); return true; }
-        const picked = [...card.querySelectorAll(`#sum-page-edits-${i} input[type="checkbox"]:checked`)].map(cb => p.edits[cb.dataset.i]);
+        const idxs = [...card.querySelectorAll(`#sum-page-edits-${i} input[type="checkbox"]:checked`)].map(cb => Number(cb.dataset.i));
+        const picked = idxs.map(n => p.edits[n]);
         if (!picked.length) throw new Error('No changes are ticked on this page. Tick some, or skip the page.');
         const b = baseOf(p);
         if (b) {
             const rows = await API.getEntryBlockRows(b.id);
+            pageLive[i] = { rows, stale: false };
             if (WikiText.toLines(rows).text !== b.text) {
+                pageLive[i].stale = true;
                 throw new Error('This page was edited in the wiki after the run started, so the line numbers no longer match. '
                     + 'Make these changes by hand in the wiki, then skip this page.');
             }
             const r = WikiText.applyEdits(rows, picked);
-            if (r.conflicts.length && !confirm(`${r.conflicts.length} of the ticked changes on "${b.name}" can't be placed on the page `
-                + '(they overlap another change or span different kinds of blocks).\n\nPublish the others and leave those out?')) return false;
+            if (r.conflicts.length) {
+                throw new Error('Not published. Fix or untick these changes first: '
+                    + r.conflicts.map(c => `change ${idxs[c] + 1}: ${r.reasons[c]}`).join('; '));
+            }
             await API.saveBlocksSafe(b.id, r.blocks);
             p.written_to = b.id;
         } else {

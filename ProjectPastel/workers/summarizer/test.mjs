@@ -122,7 +122,14 @@ w = W.applyEdits(page, [
     { op: 'replace', line: 9, end_line: 9, text: 'L' },
     { op: 'append', line: 9, text: 'M' },
 ]);
-assert.deepEqual(w.conflicts, [0, 1, 2, 3, 5]);
+assert.deepEqual(w.conflicts, [1, 2, 3, 5]);                // a paragraph+list replace is allowed now
+assert.match(w.reasons[3], /doesn't exist/);
+assert.match(w.reasons[5], /already changed/);
+// mixed kinds in one container: replaced by new blocks in place
+w = W.applyEdits(page, [{ op: 'replace', line: 2, end_line: 3, text: 'New para.\n- new item' }]);
+assert.deepEqual(w.blocks.slice(2, 5).map(b => b.type), ['paragraph', 'bulleted_list', 'bulleted_list']);
+assert.equal(w.blocks[2].content.html, 'New para.');
+assert.deepEqual(w.blocks[4].content.items, ['two <a href="#">link</a>', 'three']);
 assert.deepEqual(W.applyEdits(page, []).blocks, page);     // input never mutated
 console.log('wiki-text ok');
 // review fixes: prop newline stays one line; empty replace = delete; legacy toggle body kept
@@ -144,7 +151,13 @@ assert.equal(T.text, 'Race: Elf\n## Backstory\nAge: 30');
 assert.deepEqual(T.layout.map(x => x[0]), [0, 1, 2, 2]);
 assert.match(T.layout[2][1], /empty: insert_after line 2/);
 assert.match(T.layout[3][1], /narrow side column › property box “Attributes”/);
-assert.deepEqual(W.applyEdits(tpl, [{ op: 'insert_after', line: 3, end_line: 3, text: '- prose' }]).conflicts, [0]);
+// prose aimed after a side-column property line moves to the end of the main text (inside the toggle heading's spot)
+w = W.applyEdits(tpl, [{ op: 'insert_after', line: 3, end_line: 3, text: '- prose' }]);
+assert.deepEqual(w.conflicts, []);
+assert.equal(w.moved[0], 2);
+assert.equal(w.blocks[1].content.items[0].blocks[0].content.blocks[0].content.items[0], 'prose');
+assert.deepEqual(W.applyEdits([{ type: 'props_block', content: { rows: [{ key: 'A', value: '' }] } }],
+    [{ op: 'insert_after', line: 1, end_line: 1, text: 'prose' }]).conflicts, [0]);   // no main text anywhere
 assert.equal(W.applyEdits(tpl, [{ op: 'insert_after', line: 2, end_line: 2, text: '- inside' }]).blocks[1].content.items[0].blocks[0].content.blocks[0].content.items[0], 'inside');
 const np = W.fromTemplate(tpl, 'Race: Orc\nAge: 41\n# History\n- Did things.');
 assert.equal(np[0].content.rows[0].value, 'Orc');
@@ -154,3 +167,7 @@ assert.deepEqual(np[1].content.items[0].blocks[0].content.blocks.map(b => b.type
 assert.equal(W.hasLayout(tpl), true);
 assert.deepEqual(W.layoutKeys(tpl), ['Race', 'Age']);
 console.log('wiki-text layout ok');
+// headings added inside a toggle sit below the toggle's heading level
+w = W.applyEdits(tpl, [{ op: 'insert_after', line: 2, end_line: 2, text: '## Description\n- x' }]);
+assert.equal(w.blocks[1].content.items[0].blocks[0].content.blocks[0].type, 'heading_4');
+console.log('wiki-text toggle headings ok');
