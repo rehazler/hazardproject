@@ -21,7 +21,8 @@
 //   /submit   { stage: 'draft',  model, transcript, notes, wiki, categories, fallback? }
 //             { stage: 'final',  model, transcript, notes, wiki, categories, draft, answers, fallback? }
 //             { stage: 'import', model, doc, wiki, categories, fallback? }
-//             wiki: [{ key, name, subtitle, category, text }] (text = scripts/wiki-text.js toLines)
+//             wiki: [{ key, name, subtitle, category, text, layout }] (text/layout = scripts/wiki-text.js toLines)
+//             category_props: { categoryName: [property keys of the category's page layout] }
 //             model: 'opus' | 'sonnet' (defaults to 'opus')
 //                                                  -> Claude batch object (has .id)
 //   /status   { batch_id }                         -> Claude batch object
@@ -65,10 +66,14 @@ const PAGE_RULES = `How to update wiki pages (page_edits):
 - One page_edits item per page you change. "page" is the page key (e.g. "P3"); its edits use that page's own line numbers.
 - Never rename or move an existing page: for existing pages leave new_name, new_category and new_subtitle empty.
 - A new page has page "" and new_name, new_category (one of the listed categories) and new_subtitle (one short line, may be empty), and exactly one edit: insert_after line 0 with the whole page text. Only create a page for a significant NPC, character or location that has no page yet; check every page name and the private notes aliases first, so a misheard name never becomes a duplicate page.
-- Write in the wiki's style: flat "- " bullets of clean sentences (no nested bullets). Headings use "#" (main section) or "##" (sub-section).
+- Page layout: unnumbered "▸ in ..." lines show where the following numbered lines sit (columns, toggles, property boxes). They are not part of the text and have no line number; never target them.
+  - Prose (bullets, paragraphs) goes in the page's main text area: the main column, usually inside a toggle such as "Backstory" or "Description". Never put prose after a property line or into a narrow side column.
+  - An empty toggle shows "(this toggle is empty: insert_after line N ...)": insert_after that heading line puts text inside it.
+  - "Key: value" lines are a property box. Fill an empty value, or fix a wrong one, with replace on that line, keeping "Key: " (e.g. "Race: Siren"). Keep values short (a few words); details go in the main text.
+- Write in the wiki's style: flat "- " bullets of clean sentences (no nested bullets). Headings use "#" (main section) or "##" (sub-section). When adding many facts to a page, group them under the same sections as new pages, inside the main text area.
   - Existing page with headings: put new lines under the heading that fits (insert_after that section's last line).
   - Existing page with no headings: insert bullets after its last line; do not add headings.
-  - New page: use the sections "# Description", "# Relationships", "# History", "# Status" (leave out any that would be empty).
+  - New page: use the sections "# Description", "# Relationships", "# History", "# Status" (leave out any that would be empty). If its category lists layout properties (see the categories line), start the page text with those property lines you know, one per line ("Race: Siren"); the page is built from the category's layout and they fill its property box.
 - Prefer insert_after and append. Use replace only for a line that is now wrong (e.g. a status change), and delete only for a line that is false. Replacing a line drops any link or colour formatting on it.
 - Pages are public: write in-world facts only, never notes about the transcript or the recording.
 - Each edit's reason is shown to the DM: say what the session (or the doc) showed.`;
@@ -154,6 +159,15 @@ const importSchema = categories => ({
 
 const numbered = text => text.split('\n').map((l, i) => `${i + 1}| ${l}`).join('\n');
 
+// Numbered page lines with the page's layout notes between them (unnumbered "   ▸ ..." lines),
+// so Claude can see columns, toggles and property boxes. layout: [[afterLine, note]] from wiki-text.js.
+function withLayout(text, layout) {
+    const notes = new Map();
+    for (const [after, note] of Array.isArray(layout) ? layout : []) notes.set(after, [...(notes.get(after) || []), note]);
+    const mark = n => (notes.get(n) || []).map(t => `   ▸ ${t}`);
+    return [...mark(0), ...text.split('\n').flatMap((l, i) => [`${i + 1}| ${l}`, ...mark(i + 1)])].join('\n');
+}
+
 // Draft: names only (enough for spellings, cheap). Final/import: full text, numbered per page.
 // ponytail: every page in the chosen categories is sent, ~100-200 tokens each; a campaign with
 // hundreds of pages costs 30-60k input tokens per final pass. Add a relevance filter if that bites.
@@ -161,7 +175,7 @@ function wikiBlock(wiki, full) {
     if (!wiki.length) return '<wiki_pages>(no pages yet)</wiki_pages>';
     const head = p => `${p.key} · ${p.name} (${p.category})${p.subtitle ? ' — ' + p.subtitle : ''}`;
     const body = full
-        ? wiki.map(p => `=== ${head(p)}\n${p.text ? numbered(p.text) : '(page has no text yet)'}`).join('\n\n')
+        ? wiki.map(p => `=== ${head(p)}\n${p.text ? withLayout(p.text, p.layout) : '(page has no text yet)'}`).join('\n\n')
         : wiki.map(p => '- ' + head(p)).join('\n');
     return `<wiki_pages>\n${body}\n</wiki_pages>`;
 }
@@ -233,7 +247,10 @@ async function usageStatus(env, token) {
 function messageParams(body) {
     const wiki = Array.isArray(body.wiki) ? body.wiki : [];
     const categories = (Array.isArray(body.categories) ? body.categories : []).map(String);
-    const catLine = `Categories for new pages: ${categories.length ? categories.join(', ') : '(none chosen — create no new pages)'}`;
+    const props = body.category_props && typeof body.category_props === 'object' ? body.category_props : {};
+    const catLine = `Categories for new pages: ${categories.length
+        ? categories.map(c => Array.isArray(props[c]) && props[c].length ? `${c} (layout properties: ${props[c].join(', ')})` : c).join('; ')
+        : '(none chosen — create no new pages)'}`;
     const model = (MODELS[body.model] || MODELS.opus)[body.fallback ? 'fallback' : 'main'];
     const common = { model, max_tokens: 64000, thinking: { type: 'adaptive' } };
 

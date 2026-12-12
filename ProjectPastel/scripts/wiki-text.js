@@ -99,14 +99,17 @@ const WikiText = (() => {
     const oneLine = s => String(s ?? '').replace(/\s*\n\s*/g, ' ').trim();
 
     // ── Blocks -> units ───────────────────────────────────────────────────────
-    // A unit: { kind, arr (container array), blk, i (item/row index), line, rich, ro }
+    // A unit: { kind, arr (container array), blk, i (item/row index), line, rich, ro,
+    //          where (layout path, e.g. 'column 1 of 2 › toggle “Backstory”'), empty (toggle with no body) }
 
     const HEAD = blk => '#'.repeat(Math.max(1, Number(blk.type.slice(8)) - 1)) + ' ';
 
-    function collect(arr, out) {
+    const within = (where, label) => where ? `${where} › ${label}` : label;
+
+    function collect(arr, out, where = '') {
         arr.forEach(blk => {
             const c = blk?.content || {};
-            const add = (kind, line, extra) => out.push({ kind, arr, blk, line, rich: false, ro: false, ...extra });
+            const add = (kind, line, extra) => out.push({ kind, arr, blk, line, rich: false, ro: false, where, ...extra });
             switch (blk?.type) {
                 case 'heading_2': case 'heading_3': case 'heading_4':
                     add('heading', HEAD(blk) + htmlToText(c.html), { rich: isRich(c.html) }); break;
@@ -120,33 +123,48 @@ const WikiText = (() => {
                     (c.items || []).forEach((it, i) => add('item', (blk.type === 'numbered_list' ? `${i + 1}. ` : '- ') + htmlToText(it), { i, rich: isRich(it) }));
                     break;
                 case 'props_block':
-                    (c.rows || []).forEach((r, i) => add('prop', `${oneLine(r.key)}: ${oneLine(r.value)}`, { i }));
+                    (c.rows || []).forEach((r, i) => add('prop', `${oneLine(r.key)}: ${oneLine(r.value)}`,
+                        { i, where: within(where, c.label ? `property box “${htmlToText(c.label)}”` : 'property box') }));
                     break;
                 case 'toggle': {
                     const h = c.heading;
+                    const title = htmlToText(typeof h === 'object' && h ? h.html : h);
+                    const empty = !(Array.isArray(c.blocks) && c.blocks.length) && !c.body;
                     if (h && typeof h === 'object') {
-                        add('toggle', '#'.repeat(Math.max(1, (h.level || 2) - 1)) + ' ' + htmlToText(h.html), { rich: isRich(h.html) });
+                        add('toggle', '#'.repeat(Math.max(1, (h.level || 2) - 1)) + ' ' + title, { rich: isRich(h.html), empty });
                     } else if (typeof h === 'string' && h) {
-                        add('toggle', '# ' + htmlToText(h), { ro: true });   // legacy string heading: read-only
+                        add('toggle', '# ' + title, { ro: true });   // legacy string heading: read-only
                     }
-                    if (Array.isArray(c.blocks) && c.blocks.length) collect(c.blocks, out);
+                    if (!empty && Array.isArray(c.blocks)) collect(c.blocks, out, within(where, `toggle “${title}”`));
                     break;                                                    // legacy string body: no lines
                 }
-                case 'columns':
-                    (c.items || []).forEach(item => {
+                case 'columns': {
+                    const items = c.items || [];
+                    const widths = items.map(it => Math.max(1, (Array.isArray(it) ? 1 : it?.width) || 1));
+                    const widest = Math.max(...widths);
+                    items.forEach((item, k) => {
                         const inner = Array.isArray(item) ? item : item?.blocks;
-                        if (Array.isArray(inner)) collect(inner, out);
+                        const size = widths.every(w => w === widest) ? '' : widths[k] === widest ? ', main' : ', narrow side column';
+                        if (Array.isArray(inner)) collect(inner, out, within(where, `column ${k + 1} of ${items.length}${size}`));
                     });
                     break;
+                }
                 default: break;   // images, tables, embeds, dividers...: no text lines
             }
         });
         return out;
     }
 
+    // layout: [[afterLine, note]] — where the following lines sit on the page, and empty toggles.
+    // Shown to Claude between the numbered lines (unnumbered), so it knows columns and toggles.
     function toLines(blocks) {
         const units = collect(blocks || [], []);
-        return { text: units.map(u => u.line).join('\n'), units };
+        const layout = [];
+        units.forEach((u, i) => {
+            if (u.where !== (i ? units[i - 1].where : '')) layout.push([i, u.where ? `in ${u.where}:` : 'in the main page:']);
+            if (u.empty) layout.push([i + 1, `(this toggle is empty: insert_after line ${i + 1} puts text inside it)`]);
+        });
+        return { text: units.map(u => u.line).join('\n'), units, layout };
     }
 
     // ── Apply line edits back onto blocks ─────────────────────────────────────
@@ -228,6 +246,7 @@ const WikiText = (() => {
                 if (!(a === 0 || inRange(a))) return bad();
                 if (a > 0) {
                     const u = units[a - 1];
+                    if (u.kind === 'prop' && !String(e.text ?? '').split('\n').filter(l => l.trim()).every(l => /^[^:]+:/.test(l))) return bad();
                     if (u.kind === 'toggle' && !Array.isArray(u.blk.content.blocks) && u.blk.content.body) return bad();
                 }
             } else return bad();
@@ -336,7 +355,50 @@ const WikiText = (() => {
         return { blocks: root, conflicts };
     }
 
-    return { toLines, applyEdits, mdToBlocks, blocksToHtml, inline, htmlToText, esc };
+    // ── New page from a category's existing layout ───────────────────────────
+    // tpl: blocks of an existing page in the category. Keeps its layout (columns,
+    // toggles, property boxes, headings, dividers), drops its text and media, fills
+    // property values from "Key: value" lines of md, and puts the rest of md into
+    // the main toggle (Backstory / Description / ...), or at the end if it has none.
+    const TEXT_OR_MEDIA = new Set(['paragraph', 'bulleted_list', 'numbered_list', 'quote', 'callout', 'image', 'audio',
+        'embed', 'bookmark', 'entry_link', 'table']);
+
+    function fromTemplate(tpl, md) {
+        const toggles = [], rows = [];
+        const blank = arr => arr.filter(b => b && !TEXT_OR_MEDIA.has(b.type)).map(({ type, content }) => {
+            const c = JSON.parse(JSON.stringify(content || {}));
+            if (type === 'props_block') { (c.rows ||= []).forEach(r => { r.value = ''; rows.push(r); }); }
+            if (type === 'toggle') { c.blocks = []; delete c.body; toggles.push(c); }
+            if (type === 'columns') {
+                c.items = (c.items || []).map(it => Array.isArray(it) ? blank(it) : { ...it, blocks: blank(it?.blocks || []) });
+            }
+            return { type, content: c };
+        });
+        const root = blank(tpl || []);
+        const keys = new Map(rows.map(r => [String(r.key).trim().toLowerCase(), r]));
+        const body = [];
+        for (const line of String(md || '').split('\n')) {
+            const m = /^([^:#>*\-][^:]{0,40}):\s*(.*)$/.exec(line.trim());
+            const row = m && keys.get(m[1].trim().toLowerCase());
+            if (row && !row.value) row.value = m[2].trim();
+            else body.push(line);
+        }
+        const blocks = mdToBlocks(body.join('\n'));
+        const main = toggles.find(t => /backstory|description|bio|about|story|overview|notes|info/i.test(htmlToText(t.heading?.html ?? t.heading)))
+            || toggles[0];
+        if (!main) return [...root, ...blocks];
+        // Headings inside a toggle sit one level below its own heading.
+        const lvl = Number(main.heading?.level) || 2;
+        main.blocks = blocks.map(b => b.type.startsWith('heading_')
+            ? { ...b, type: 'heading_' + Math.min(4, Number(b.type.slice(8)) + lvl - 1) } : b);
+        return root;
+    }
+
+    // Does this page have a layout worth copying for new pages of its category?
+    const hasLayout = blocks => (blocks || []).some(b => b?.type === 'columns' || b?.type === 'toggle' || b?.type === 'props_block');
+    const layoutKeys = blocks => collect(blocks || [], []).filter(u => u.kind === 'prop').map(u => String(u.blk.content.rows[u.i].key).trim()).filter(Boolean);
+
+    return { toLines, applyEdits, fromTemplate, hasLayout, layoutKeys, mdToBlocks, blocksToHtml, inline, htmlToText, esc };
 })();
 
 if (typeof module !== 'undefined') module.exports = WikiText;

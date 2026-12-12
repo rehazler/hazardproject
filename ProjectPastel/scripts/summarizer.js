@@ -146,8 +146,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             const [ref, ctx] = await Promise.all([API.getCampaignReference(campaign.id), wikiContext()]);
             const batch = await (await call('/submit', {
                 stage, transcript: job.transcript, notes: ref.content, doc: imp ? job.reference_base : undefined,
-                wiki: ctx.pages.map(({ key, name, subtitle, category, text }) => ({ key, name, subtitle, category, text })),
-                categories: ctx.categories, model: job.model_choice, fallback: job.use_fallback, ...extra,
+                wiki: ctx.pages.map(({ key, name, subtitle, category, text, layout }) => ({ key, name, subtitle, category, text, layout })),
+                categories: ctx.categories, category_props: ctx.category_props, model: job.model_choice, fallback: job.use_fallback, ...extra,
             })).json();
             // reference_base / wiki_base = the exact text the final (or import) pass numbered; its line edits refer to it.
             job = await API.updateSummaryJob(job.id, {
@@ -627,13 +627,19 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         const cats = campCats.filter(c => catIds.includes(c.id));
         const names = new Map(cats.map(c => [c.id, c.name]));
         const pages = await API.getWikiPages(cats.map(c => c.id));
+        // Property keys of each category's page layout (new pages copy it), from its first page that has one.
+        const category_props = {};
+        for (const p of pages) {
+            const name = names.get(p.category_id);
+            if (!(name in category_props) && WikiText.hasLayout(p.blocks)) category_props[name] = WikiText.layoutKeys(p.blocks);
+        }
         return {
-            categories: cats.map(c => c.name),
+            categories: cats.map(c => c.name), category_props,
             pages: pages.map((p, i) => {
                 const L = WikiText.toLines(p.blocks);
                 return {
                     key: 'P' + (i + 1), id: p.id, name: p.name, subtitle: p.subtitle || '', category: names.get(p.category_id),
-                    text: L.text, rich: L.units.flatMap((u, j) => u.rich ? [j + 1] : []),
+                    text: L.text, layout: L.layout, rich: L.units.flatMap((u, j) => u.rich ? [j + 1] : []),
                 };
             }),
         };
@@ -1241,6 +1247,9 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         });
     }
 
+    // The category a new page goes in (fixed once the entry exists).
+    const cat0 = (p, card) => p.created_category || card.querySelector('.sum-np-cat').value;
+
     // Publishes the ticked changes of one page. Returns false if the editor backed out.
     // p.written_to / p.created_id make a retry after a failure part way safe: the page is
     // never written twice and a new page is never created twice.
@@ -1278,7 +1287,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                 let entryId = p.created_id;
                 if (!entryId) {
                     const name = p.new_name.trim();
-                    const cat = campCats.find(c => c.id === card.querySelector('.sum-np-cat').value);
+                    const cat = campCats.find(c => c.id === cat0(p, card));
                     if (!name) throw new Error('Give the new page a name.');
                     if (!cat) throw new Error('Pick a category for the new page.');
                     if (campEntries.some(e => e.name.trim().toLowerCase() === name.toLowerCase())
@@ -1289,9 +1298,12 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                         sort_order: existing.reduce((m, e) => Math.max(m, e.sort_order ?? 0), -1) + 1,
                     });
                     entryId = p.created_id = entry.id;
+                    p.created_category = cat.id;
                     campEntries.push({ id: entry.id, name, category_id: cat.id });
                 }
-                await API.saveBlocks(entryId, mdToBlocks(text));   // brand-new page: nothing to lose
+                // Copy the layout of the category's first page that has one (e.g. a professor template).
+                const donor = (await API.getWikiPages([cat0(p, card)])).find(x => x.id !== entryId && WikiText.hasLayout(x.blocks));
+                await API.saveBlocks(entryId, donor ? WikiText.fromTemplate(donor.blocks, text) : mdToBlocks(text));   // brand-new page: nothing to lose
                 p.written_to = entryId;
             }
         }

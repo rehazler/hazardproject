@@ -131,3 +131,26 @@ assert.equal(W.toLines(pp).text, 'Status: Alive well\nx');
 assert.deepEqual(W.applyEdits(pp, [{ op: 'replace', line: 2, end_line: 2, text: '' }]).blocks.length, 1);
 assert.deepEqual(W.applyEdits(page, [{ op: 'replace', line: 11, end_line: 11, text: 'a\nb' }]).conflicts, [0]);
 console.log('wiki-text review fixes ok');
+// layout notes, prose after a property line, new page from a category layout
+const tpl = [
+    { type: 'props_block', content: { rows: [{ key: 'Race', value: 'Elf' }] } },
+    { type: 'columns', content: { items: [
+        { width: 4, blocks: [{ type: 'toggle', content: { heading: { html: 'Backstory', level: 3 }, blocks: [] } }] },
+        { width: 1, blocks: [{ type: 'props_block', content: { label: 'Attributes', rows: [{ key: 'Age', value: '30' }] } }, { type: 'image', content: { url: 'x' } }] },
+    ] } },
+];
+const T = W.toLines(tpl);
+assert.equal(T.text, 'Race: Elf\n## Backstory\nAge: 30');
+assert.deepEqual(T.layout.map(x => x[0]), [0, 1, 2, 2]);
+assert.match(T.layout[2][1], /empty: insert_after line 2/);
+assert.match(T.layout[3][1], /narrow side column › property box “Attributes”/);
+assert.deepEqual(W.applyEdits(tpl, [{ op: 'insert_after', line: 3, end_line: 3, text: '- prose' }]).conflicts, [0]);
+assert.equal(W.applyEdits(tpl, [{ op: 'insert_after', line: 2, end_line: 2, text: '- inside' }]).blocks[1].content.items[0].blocks[0].content.blocks[0].content.items[0], 'inside');
+const np = W.fromTemplate(tpl, 'Race: Orc\nAge: 41\n# History\n- Did things.');
+assert.equal(np[0].content.rows[0].value, 'Orc');
+assert.equal(np[1].content.items[1].blocks.length, 1);                                 // image dropped
+assert.equal(np[1].content.items[1].blocks[0].content.rows[0].value, '41');
+assert.deepEqual(np[1].content.items[0].blocks[0].content.blocks.map(b => b.type), ['heading_4', 'bulleted_list']);
+assert.equal(W.hasLayout(tpl), true);
+assert.deepEqual(W.layoutKeys(tpl), ['Race', 'Age']);
+console.log('wiki-text layout ok');
