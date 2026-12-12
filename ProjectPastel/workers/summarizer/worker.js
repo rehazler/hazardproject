@@ -23,6 +23,7 @@
 //             { stage: 'import', model, doc, wiki, categories, fallback? }
 //             wiki: [{ key, name, subtitle, category, text, layout }] (text/layout = scripts/wiki-text.js toLines)
 //             category_props: { categoryName: [property keys of the category's page layout] }
+//             all_categories: every non-recap category name of the campaign (for placing new pages)
 //             model: 'opus' | 'sonnet' (defaults to 'opus')
 //                                                  -> Claude batch object (has .id)
 //   /status   { batch_id }                         -> Claude batch object
@@ -65,7 +66,7 @@ You are running inside a website tool, not a file system.
 const PAGE_RULES = `How to update wiki pages (page_edits):
 - One page_edits item per page you change. "page" is the page key (e.g. "P3"); its edits use that page's own line numbers.
 - Never rename or move an existing page: for existing pages leave new_name, new_category and new_subtitle empty.
-- A new page has page "" and new_name, new_category (one of the listed categories) and new_subtitle (one short line, may be empty), and exactly one edit: insert_after line 0 with the whole page text. Only create a page for a significant NPC, character or location that has no page yet; check every page name and the private notes aliases first, so a misheard name never becomes a duplicate page.
+- A new page has page "" and new_name, new_category (an existing category, or a new one when none fits) and new_subtitle (one short line, may be empty), and exactly one edit: insert_after line 0 with the whole page text. Only create a page for a significant NPC, character or location that has no page yet; check every page name and the private notes aliases first, so a misheard name never becomes a duplicate page.
 - Page layout: unnumbered "▸ in ..." lines show where the following numbered lines sit (columns, toggles, property boxes). They are not part of the text and have no line number; never target them.
   - Prose (bullets, paragraphs) goes in the page's main text area: the main column, usually inside a toggle such as "Backstory" or "Description". Never put prose after a property line or into a narrow side column.
   - An empty toggle shows "(this toggle is empty: insert_after line N ...)": insert_after that heading line puts text inside it.
@@ -119,15 +120,15 @@ const EDIT_LIST = {
     },
 };
 
-// new_category is limited to the campaign's chosen categories ('' for existing pages).
-const pageEditList = categories => ({
+// new_category: an existing category, a new category name, or '' for existing pages.
+const pageEditList = () => ({
     type: 'array',
     items: {
         type: 'object',
         properties: {
             page:         { type: 'string', description: 'Page key such as "P3", or "" for a new page.' },
             new_name:     { type: 'string' },
-            new_category: { type: 'string', enum: [...new Set(['', ...categories])] },
+            new_category: { type: 'string', description: 'Existing category name, or a short new one (created when published). Empty for existing pages.' },
             new_subtitle: { type: 'string' },
             edits:        EDIT_LIST,
         },
@@ -136,21 +137,21 @@ const pageEditList = categories => ({
     },
 });
 
-const finalSchema = categories => ({
+const finalSchema = () => ({
     type: 'object',
     properties: {
         summary_edits: EDIT_LIST,
         notes_edits:   EDIT_LIST,
-        page_edits:    pageEditList(categories),
+        page_edits:    pageEditList(),
     },
     required: ['summary_edits', 'notes_edits', 'page_edits'],
     additionalProperties: false,
 });
 
-const importSchema = categories => ({
+const importSchema = () => ({
     type: 'object',
     properties: {
-        page_edits: pageEditList(categories),
+        page_edits: pageEditList(),
         notes_text: { type: 'string', description: 'The cleaned private notes, complete, in the fixed two-section layout.' },
     },
     required: ['page_edits', 'notes_text'],
@@ -248,16 +249,19 @@ function messageParams(body) {
     const wiki = Array.isArray(body.wiki) ? body.wiki : [];
     const categories = (Array.isArray(body.categories) ? body.categories : []).map(String);
     const props = body.category_props && typeof body.category_props === 'object' ? body.category_props : {};
-    const catLine = `Categories for new pages: ${categories.length
-        ? categories.map(c => Array.isArray(props[c]) && props[c].length ? `${c} (layout properties: ${props[c].join(', ')})` : c).join('; ')
-        : '(none chosen — create no new pages)'}`;
+    const all = (Array.isArray(body.all_categories) ? body.all_categories : categories).map(String);
+    const catLine = `Existing wiki categories: ${all.length
+        ? all.map(c => Array.isArray(props[c]) && props[c].length ? `${c} (layout properties: ${props[c].join(', ')})` : c).join('; ')
+        : '(none yet)'}\n`
+        + 'A new page goes in the existing category that fits it. If none fits, set new_category to a short, plural new category name '
+        + '(e.g. "Factions", "Locations", "NPCs") — use the same new name for every page that belongs in it. It is created when the DM publishes.';
     const model = (MODELS[body.model] || MODELS.opus)[body.fallback ? 'fallback' : 'main'];
     const common = { model, max_tokens: 64000, thinking: { type: 'adaptive' } };
 
     if (body.stage === 'import') {
         return {
             ...common,
-            output_config: { effort: 'high', format: { type: 'json_schema', schema: importSchema(categories) } },
+            output_config: { effort: 'high', format: { type: 'json_schema', schema: importSchema() } },
             system: [{ type: 'text', text: IMPORT_PROMPT }],
             messages: [{ role: 'user', content: [
                 { type: 'text', text: `<reference_doc>\n${body.doc.trim()}\n</reference_doc>` },
@@ -278,7 +282,7 @@ function messageParams(body) {
             { type: 'text', text: 'Summarize this session following the skill (skip Step 6). Use the wiki page names and the private notes as the name authority. Return the summary and every clarification you need from the DM.' },
         );
     } else {
-        schema = finalSchema(categories);
+        schema = finalSchema();
         const answers = Array.isArray(body.answers) ? body.answers : [];
         const qa = answers.length
             ? answers.map((a, i) => `${i + 1}. [${a.location || ''}] ${a.question}\n   DM answer: ${a.answer?.trim() || '(no answer — keep your best judgment)'}`).join('\n')

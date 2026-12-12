@@ -147,7 +147,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             const batch = await (await call('/submit', {
                 stage, transcript: job.transcript, notes: ref.content, doc: imp ? job.reference_base : undefined,
                 wiki: ctx.pages.map(({ key, name, subtitle, category, text, layout }) => ({ key, name, subtitle, category, text, layout })),
-                categories: ctx.categories, category_props: ctx.category_props, model: job.model_choice, fallback: job.use_fallback, ...extra,
+                categories: ctx.categories, category_props: ctx.category_props, all_categories: ctx.all_categories, model: job.model_choice, fallback: job.use_fallback, ...extra,
             })).json();
             // reference_base / wiki_base = the exact text the final (or import) pass numbered; its line edits refer to it.
             job = await API.updateSummaryJob(job.id, {
@@ -616,6 +616,24 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         try { await API.saveCampaignCategories(campaign.id, ids); }
         catch (e) { note('sum-cats-msg', 'Not saved: ' + e.message, true); }
     }
+    // Id of the named category, creating (and ticking) it if it doesn't exist yet.
+    async function ensureCategory(name) {
+        name = (name || '').trim();
+        if (!name) throw new Error('Give the category a name.');
+        const have = campCats.find(c => c.name.toLowerCase() === name.toLowerCase());
+        if (have) return have.id;
+        if (RECAP.test(name)) throw new Error('Recap categories can\'t hold pages here. Pick another name.');
+        const sort_order = (await API.getCategories(campaign.id)).reduce((m, c) => Math.max(m, c.sort_order ?? -1), -1) + 1;
+        const row = await API.createCategory(campaign.id, { name, sort_order });
+        campCats.push(row);
+        await saveWikiCats([...catIds, row.id]);
+        return row.id;
+    }
+    guarded($('sum-cats-add'), async () => {
+        try { await ensureCategory($('sum-cats-new').value); $('sum-cats-new').value = ''; note('sum-cats-msg', ''); }
+        catch (e) { note('sum-cats-msg', e.message, true); }
+    });
+    $('sum-cats-new').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('sum-cats-add').click(); } });
     $('sum-cats-list').addEventListener('change', () =>
         saveWikiCats([...$('sum-cats-list').querySelectorAll('input:checked')].map(cb => cb.value)));
     $('sum-cats-all').addEventListener('click', () => saveWikiCats(campCats.map(c => c.id)));
@@ -634,7 +652,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             if (!(name in category_props) && WikiText.hasLayout(p.blocks)) category_props[name] = WikiText.layoutKeys(p.blocks);
         }
         return {
-            categories: cats.map(c => c.name), category_props,
+            categories: cats.map(c => c.name), category_props, all_categories: campCats.map(c => c.name),
             pages: pages.map((p, i) => {
                 const L = WikiText.toLines(p.blocks);
                 return {
@@ -777,7 +795,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     guarded($('sum-ref-import'), async () => {
         const doc = $('sum-ref-text').value.trim();
         if (!doc) { note('sum-ref-msg', 'Paste, upload or load the reference doc to import first.', true); return; }
-        if (!catIds.length) { note('sum-ref-msg', 'Choose the wiki categories first (Wiki categories, at the top of the page).', true); return; }
+        if (campCats.length && !catIds.length && !confirm('No wiki categories are chosen, so Claude won\'t see the existing wiki pages and may create duplicates.\n\n'
+            + 'You can choose some under "Wiki categories" at the top of the page.\n\nImport anyway?')) return;
         if (job || await API.getOpenSummaryJob(campaign.id)) {
             note('sum-ref-msg', 'Finish or discard the current run first.', true); return;
         }
@@ -1188,11 +1207,14 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         let fields = '';
         if (!b) {
             const dup = campEntries.find(e => e.name.trim().toLowerCase() === p.new_name.trim().toLowerCase());
-            const cat = campCats.find(c => c.name === p.new_category);
+            const nc = (p.new_category || '').trim();
+            const cat = p.created_category ? campCats.find(c => c.id === p.created_category) : campCats.find(c => c.name.toLowerCase() === nc.toLowerCase());
             fields = `
                 <div class="login-field"><label>Page name</label><input type="text" data-np="new_name" data-i="${i}" value="${esc(p.new_name)}"></div>
                 <div class="login-field"><label>Category</label><select class="sum-np-cat">${campCats.map(c =>
-                    `<option value="${c.id}"${cat?.id === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+                    `<option value="${c.id}"${cat?.id === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}${nc && !cat
+                    ? `<option value="new:${esc(nc)}" selected>+ New category: ${esc(nc)}</option>` : ''}<option value="__new__">+ New category…</option></select>
+                    <input type="text" class="sum-np-newcat" placeholder="New category name" hidden></div>
                 <div class="login-field"><label>Subtitle (optional)</label><input type="text" data-np="new_subtitle" data-i="${i}" value="${esc(p.new_subtitle)}"></div>
                 <div class="login-field"><label>Or add this text to the end of an existing page</label><select class="sum-np-merge">
                     <option value="">No, create a new page</option>${campEntries.map(e =>
@@ -1248,7 +1270,16 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     }
 
     // The category a new page goes in (fixed once the entry exists).
-    const cat0 = (p, card) => p.created_category || card.querySelector('.sum-np-cat').value;
+    async function catFor(p, card) {
+        if (p.created_category) return p.created_category;
+        const v = card.querySelector('.sum-np-cat').value;
+        if (v.startsWith('new:')) return ensureCategory(v.slice(4));
+        if (v === '__new__') return ensureCategory(card.querySelector('.sum-np-newcat').value);
+        return v;
+    }
+    $('sum-pages-list').addEventListener('change', e => {
+        if (e.target.classList.contains('sum-np-cat')) e.target.closest('.login-field').querySelector('.sum-np-newcat').hidden = e.target.value !== '__new__';
+    });
 
     // Publishes the ticked changes of one page. Returns false if the editor backed out.
     // p.written_to / p.created_id make a retry after a failure part way safe: the page is
@@ -1285,13 +1316,16 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                 if (mb && mb.text === WikiText.toLines(rows).text) mb.text = WikiText.toLines(blocks).text;
             } else {
                 let entryId = p.created_id;
+                let catId = p.created_category;
                 if (!entryId) {
                     const name = p.new_name.trim();
-                    const cat = campCats.find(c => c.id === cat0(p, card));
                     if (!name) throw new Error('Give the new page a name.');
-                    if (!cat) throw new Error('Pick a category for the new page.');
                     if (campEntries.some(e => e.name.trim().toLowerCase() === name.toLowerCase())
                         && !confirm(`A page named "${name}" already exists.\n\nCreate another one with the same name?`)) return false;
+                    const catId0 = await catFor(p, card);
+                    const cat = campCats.find(c => c.id === catId0);
+                    if (!cat) throw new Error('Pick a category for the new page.');
+                    catId = cat.id;
                     const existing = await API.getEntries(cat.id);
                     const entry = await API.createEntry(cat.id, {
                         name, subtitle: p.new_subtitle.trim() || null, extra_props: {},
@@ -1302,7 +1336,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                     campEntries.push({ id: entry.id, name, category_id: cat.id });
                 }
                 // Copy the layout of the category's first page that has one (e.g. a professor template).
-                const donor = (await API.getWikiPages([cat0(p, card)])).find(x => x.id !== entryId && WikiText.hasLayout(x.blocks));
+                const donor = (await API.getWikiPages([catId])).find(x => x.id !== entryId && WikiText.hasLayout(x.blocks));
                 await API.saveBlocks(entryId, donor ? WikiText.fromTemplate(donor.blocks, text) : mdToBlocks(text));   // brand-new page: nothing to lose
                 p.written_to = entryId;
             }
