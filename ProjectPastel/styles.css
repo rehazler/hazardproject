@@ -2059,6 +2059,7 @@ body.wiki-page img.wiki-entry-thumb {
     display: flex;
     align-items: center;
 }
+.wiki-entry-list li[hidden] { display: none; }   /* "Load more" pages the list; display:flex above would override hidden */
 
 .wiki-entry-link {
     flex: 1;
