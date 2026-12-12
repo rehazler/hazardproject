@@ -24,6 +24,7 @@
             <button id="et-edit"      class="et-btn">✏ Edit</button>
             <button id="et-save"      class="et-btn et-primary" style="display:none">✓ Save</button>
             <button id="et-cancel"    class="et-btn"            style="display:none">✗ Cancel</button>
+            <button id="et-markdown"  class="et-btn"            style="display:none" title="Paste Markdown or plain text into this page">⬇ Paste Markdown</button>
             <button id="et-templates" class="et-btn">📋 Templates</button>
             <button id="et-media"     class="et-btn">📁 Media</button>
             <button id="et-logout"    class="et-btn et-danger">⏻ Log out</button>
@@ -33,6 +34,7 @@
     const etEdit      = document.getElementById('et-edit');
     const etSave      = document.getElementById('et-save');
     const etCancel    = document.getElementById('et-cancel');
+    const etMarkdown  = document.getElementById('et-markdown');
     const etTemplates = document.getElementById('et-templates');
     const etMedia     = document.getElementById('et-media');
     const etLogout    = document.getElementById('et-logout');
@@ -48,6 +50,7 @@
         etEdit.style.display   = 'none';
         etSave.style.display   = 'none';
         etCancel.style.display = 'none';
+        etMarkdown.style.display = 'none';
         setStatus('');
     }
 
@@ -1854,6 +1857,7 @@
         etEdit.style.display   = 'none';
         etSave.style.display   = '';
         etCancel.style.display = '';
+        etMarkdown.style.display = '';
 
         try {
             setStatus('Loading editor…');
@@ -2139,6 +2143,7 @@
             etEdit.style.display   = '';
             etSave.style.display   = 'none';
             etCancel.style.display = 'none';
+            etMarkdown.style.display = 'none';
         }
     }
 
@@ -2281,6 +2286,7 @@
         etEdit.style.display   = '';
         etSave.style.display   = 'none';
         etCancel.style.display = 'none';
+        etMarkdown.style.display = 'none';
         document.getElementById('sb-entry-settings')?.remove();
         setStatus('');
     }
@@ -3492,6 +3498,61 @@
     }
 
     etTemplates.addEventListener('click', _openTemplatePanel);
+    etMarkdown.addEventListener('click', _openMarkdownPanel);
+
+    // ── Paste Markdown ────────────────────────────────────────────────────────
+    // Turns pasted Markdown (or plain text) into normal wiki blocks in the open
+    // editor. Nothing is saved until ✓ Save, so ✗ Cancel still undoes it.
+    function _openMarkdownPanel() {
+        if (!_ejInstance) return;
+        const panel = _showPanel('⬇ Paste Markdown', `
+            <p class="wes-hint">Paste Markdown: <code>#</code> headings, <code>-</code> bullets, <code>&gt;</code> quotes,
+                <code>**bold**</code>, <code>*italic*</code>, <code>\`code\`</code>, <code>---</code> dividers, <code>[text](https://…)</code> links.
+                Or choose Plain text. Nothing is saved until you click ✓ Save.</p>
+            <textarea id="md-text" class="ej-textarea md-text" rows="16"
+                placeholder="# Session 3 Summary&#10;---&#10;### The Classroom&#10;- First thing that happened…"></textarea>
+            <div class="md-opts">
+                <span><label><input type="radio" name="md-fmt" value="md" checked> Markdown</label>
+                      <label><input type="radio" name="md-fmt" value="plain"> Plain text</label></span>
+                <span><label><input type="radio" name="md-where" value="end" checked> Add to the end</label>
+                      <label><input type="radio" name="md-where" value="replace"> Replace the page</label></span>
+            </div>
+            <button type="button" class="et-btn" id="md-load" title="Fill the box with this page's current text, e.g. to turn raw Markdown on the page into formatting">Load this page's text</button>`, {
+            okLabel: 'Insert',
+            onOk: async p => {
+                const text = p.querySelector('#md-text').value;
+                if (!text.trim()) return;
+                const fmt = p.querySelector('input[name="md-fmt"]:checked').value;
+                const replace = p.querySelector('input[name="md-where"]:checked').value === 'replace';
+                const blocks = fmt === 'md' ? WikiText.mdToBlocks(text)
+                    : text.split(/\n\s*\n/).map(t => t.trim()).filter(Boolean)
+                        .map(t => ({ type: 'paragraph', content: { html: t.split('\n').map(WikiText.esc).join('<br>') } }));
+                if (!blocks.length) return;
+                const data = blocksToEditorData(blocks);
+                try {
+                    if (replace) {
+                        await _ejInstance.render(data);
+                    } else {
+                        const at = _ejInstance.blocks.getBlocksCount();
+                        data.blocks.forEach((b, i) => _ejInstance.blocks.insert(b.type, b.data, undefined, at + i, false));
+                    }
+                    setStatus(`Inserted ${blocks.length} block${blocks.length === 1 ? '' : 's'} — click ✓ Save to keep them.`);
+                } catch (err) { setStatus('Insert failed: ' + err.message, true); }
+            },
+        });
+        panel.querySelector('#md-load').addEventListener('click', async () => {
+            try {
+                const blocks = editorDataToBlocks(await _ejInstance.save());
+                // Text lines; plain paragraphs get blank lines around them so they stay separate,
+                // while lines that are already Markdown (raw "# …", "- …", "> …") keep their structure.
+                const MD = /^(#{1,6}\s|[-*+]\s|\d+\.\s|>|-{3,}$|\*{3,}$|_{3,}$)/;
+                const lines = WikiText.toLines(blocks).units.map(u =>
+                    (u.kind === 'paragraph' || u.kind === 'callout') && !MD.test(u.line.trim()) ? `\n${u.line}\n` : u.line);
+                panel.querySelector('#md-text').value = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+                panel.querySelector('input[name="md-where"][value="replace"]').checked = true;
+            } catch (err) { setStatus('Could not read the page: ' + err.message, true); }
+        });
+    }
     etMedia.addEventListener('click', _openMediaManager);
 
     // ── CRUD helpers ──────────────────────────────────────────────────────────
