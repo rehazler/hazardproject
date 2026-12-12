@@ -3509,7 +3509,7 @@
             <p class="wes-hint">Paste Markdown: <code>#</code> headings, <code>-</code> bullets, <code>&gt;</code> quotes,
                 <code>**bold**</code>, <code>*italic*</code>, <code>\`code\`</code>, <code>---</code> dividers, <code>[text](https://…)</code> links.
                 Or choose Plain text. Nothing is saved until you click ✓ Save.</p>
-            <textarea id="md-text" class="ej-textarea md-text" rows="16"
+            <textarea id="md-text" class="ej-input ej-textarea md-text" rows="16"
                 placeholder="# Session 3 Summary&#10;---&#10;### The Classroom&#10;- First thing that happened…"></textarea>
             <div class="md-opts">
                 <span><label><input type="radio" name="md-fmt" value="md" checked> Markdown</label>

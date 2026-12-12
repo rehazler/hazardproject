@@ -27,6 +27,25 @@ const _IMPORT_PART_CHARS = 40000;
 const _WIKI_FULL_CHARS = 300000;
 
 (async function () {
+    // None of this page's boxes hold logins: tell password managers (Bitwarden, 1Password,
+    // LastPass) to skip them, including boxes added later by dialogs and cards. Without this
+    // Bitwarden badges every field and flags the modal dialogs as "interfering".
+    const FIELDS = 'input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, select';
+    const noAutofill = root => {
+        const els = root.matches?.(FIELDS) ? [root] : [];
+        els.push(...(root.querySelectorAll?.(FIELDS) || []));
+        for (const el of els) {
+            if (el.hasAttribute('data-bwignore')) continue;
+            el.setAttribute('data-bwignore', '');
+            el.setAttribute('data-1p-ignore', '');
+            el.setAttribute('data-lpignore', 'true');
+            el.setAttribute('autocomplete', 'off');
+        }
+    };
+    noAutofill(document);
+    new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) noAutofill(n); })
+        .observe(document.body, { childList: true, subtree: true });
+
     await auth.init();
     if (!auth.isEditor()) { location.replace('login.html'); return; }
     document.getElementById('nav-editor-guide')?.style.removeProperty('display');
