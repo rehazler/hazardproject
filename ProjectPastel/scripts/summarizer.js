@@ -164,12 +164,19 @@ const _WIKI_FULL_CHARS = 300000;
                 categories: ctx.categories, category_props: ctx.category_props, all_categories: ctx.all_categories, model: job.model_choice, fallback: job.use_fallback, ...extra,
             })).json();
             // reference_base / wiki_base = the exact text the final (or import) pass numbered; its line edits refer to it.
+            API.logRunEvent(job.id, 'submit', {
+                stage, model: job.model_choice, fallback: !!job.use_fallback, batch_id: batch.id,
+                parts: imp ? docParts.length : 1, pages_total: ctx.pages.length,
+                pages_names_only: imp ? Math.max(0, ...docParts.map(t => boundPages(ctx.pages, t).filter(x => x.omitted).length)) : pages.filter(x => x.omitted).length,
+                input_chars: imp ? (job.reference_base || '').length : (job.transcript || '').length,
+            });
             job = await API.updateSummaryJob(job.id, {
                 status: 'running', batch_id: batch.id,
                 reference_base: imp ? job.reference_base : ref.content.trim(),
                 ...(stage === 'draft' ? {} : { wiki_base: pages }),
             });
         } catch (e) {
+            API.logRunEvent(job.id, 'error', { stage, message: e.message });
             job = await API.updateSummaryJob(job.id, { status: 'error', error: e.message });
         }
         render();
@@ -226,13 +233,13 @@ const _WIKI_FULL_CHARS = 300000;
     async function fetchResults(batchId) {
         const num = o => +(/-(\d+)$/.exec(o.custom_id || '')?.[1] || 0);
         return (await (await call('/results', { batch_id: batchId })).text()).split('\n').filter(l => l.trim())
-            .map(l => JSON.parse(l)).sort((a, b) => num(a) - num(b)).map(o => o.result);
+            .map(l => JSON.parse(l)).sort((a, b) => num(a) - num(b)).map(o => ({ ...o.result, custom_id: o.custom_id }));
     }
 
     // Logs usage for a succeeded result. message_id makes repeats a no-op.
-    async function logResult(stage, result) {
+    async function logResult(stage, result, jobId, customId) {
         if (result.type !== 'succeeded') return;
-        await API.logAiUsage(stage, result.message)
+        await API.logAiUsage(stage, result.message, { job_id: jobId, custom_id: customId })
             .catch(e => console.warn('[summarizer] usage log failed', e));
         refreshUsage();
     }
@@ -259,7 +266,11 @@ const _WIKI_FULL_CHARS = 300000;
 
     // Turns a batch result into the job's next state.
     async function handleResult(j, results) {
-        const fail = error => API.updateSummaryJob(j.id, { status: 'error', error });
+        const fail = error => { API.logRunEvent(j.id, 'error', { stage: j.stage, message: error }); return API.updateSummaryJob(j.id, { status: 'error', error }); };
+        API.logRunEvent(j.id, 'result', { stage: j.stage, parts: results.map(r => ({
+            custom_id: r.custom_id, type: r.type, stop_reason: r.message?.stop_reason || null,
+            output_tokens: r.message?.usage?.output_tokens || 0,
+            error: r.type === 'errored' ? (r.error?.error?.message || r.error?.message || '') : undefined })) });
         if (j.stage === 'import') return handleImport(j, results, fail);
         const result = results[0];
         if (result.type !== 'succeeded') {
@@ -268,11 +279,12 @@ const _WIKI_FULL_CHARS = 300000;
                 : `The request ${result.type} before Claude finished. Try again.`);
         }
         const msg = result.message;
-        await logResult(j.stage, result);
+        await logResult(j.stage, result, j.id, result.custom_id);
 
         if (msg.stop_reason === 'refusal') {
             if (j.use_fallback) return fail('Both the main and the fallback model declined this transcript.');
             // Remember it: "Try again" (and every later step of this run) uses the fallback model.
+            API.logRunEvent(j.id, 'error', { stage: j.stage, message: 'refusal: retrying on fallback model' });
             return API.updateSummaryJob(j.id, {
                 status: 'error', use_fallback: true,
                 error: 'Claude declined to process this transcript. "Try again" will retry on a different Claude model.',
@@ -310,7 +322,7 @@ const _WIKI_FULL_CHARS = 300000;
 
     // An import is one request per doc part; all parts are merged into one review.
     async function handleImport(j, results, fail) {
-        for (const r of results) await logResult(j.stage, r);
+        for (const r of results) await logResult(j.stage, r, j.id, r.custom_id);
         const n = results.length, label = k => n > 1 ? ` (part ${k + 1} of ${n})` : '';
         for (const [k, r] of results.entries()) {
             if (r.type !== 'succeeded') {
@@ -321,6 +333,7 @@ const _WIKI_FULL_CHARS = 300000;
         }
         if (results.some(r => r.message.stop_reason === 'refusal')) {
             if (j.use_fallback) return fail('Both the main and the fallback model declined this transcript.');
+            API.logRunEvent(j.id, 'error', { stage: j.stage, message: 'refusal: retrying on fallback model' });
             return API.updateSummaryJob(j.id, {
                 status: 'error', use_fallback: true,
                 error: 'Claude declined to process this transcript. "Try again" will retry on a different Claude model.',
@@ -803,6 +816,7 @@ const _WIKI_FULL_CHARS = 300000;
                 job = await API.updateSummaryJob(job.id, { reference_proposed: text });
                 await loadReference();
             }
+            API.logRunEvent(job.id, 'notes', { action: skip ? 'skipped' : 'saved', ticked: skip ? 0 : document.querySelectorAll('#sum-diff-reference input[data-kind="reference"]:checked').length, of: job.reference_edits.length });
             refDialog.close();
         } catch (e) { note(msg, e.message, true); }
         finally { $('sum-ref-apply').disabled = $('sum-ref-skip').disabled = false; }
@@ -917,6 +931,7 @@ const _WIKI_FULL_CHARS = 300000;
             : 'Discard this run?\n\nThe draft, your answers and the transcript for this run are cleared from the page. This cannot be undone.';
         if (!confirm(msg)) return;
         if (live) await call('/cancel', { batch_id: job.batch_id }).catch(e => console.warn('[summarizer] cancel failed', e));
+        API.logRunEvent(job.id, 'finish', { discarded: true, canceled: !!live });
         await API.updateSummaryJob(job.id, { stage: 'done', status: live ? 'canceled' : 'closed' });
         job = null;
         render();
@@ -928,7 +943,7 @@ const _WIKI_FULL_CHARS = 300000;
         for (const j of await API.getCanceledSummaryJobs()) {
             const batch = await (await call('/status', { batch_id: j.batch_id })).json();
             if (batch.processing_status !== 'ended') continue;
-            for (const r of await fetchResults(j.batch_id)) await logResult(j.stage, r);
+            for (const r of await fetchResults(j.batch_id)) await logResult(j.stage, r, j.id, r.custom_id);
             await API.updateSummaryJob(j.id, { status: 'closed' });
         }
     }
@@ -1065,6 +1080,7 @@ const _WIKI_FULL_CHARS = 300000;
         const p = job.page_edits[i], b = baseOf(p);
         const max = b && b.text ? b.text.split('\n').length : 0;
         const v = Math.min(max, Math.max(0, Math.round(Number(inp.value)) || 0));
+        if (p.edits[n]._orig_line === undefined) p.edits[n]._orig_line = p.edits[n].line;
         p.edits[n].line = p.edits[n].end_line = v;
         saveLater('page_edits');
         const list = $(`sum-page-edits-${i}`);
@@ -1327,6 +1343,16 @@ const _WIKI_FULL_CHARS = 300000;
                 pageLive[i] = { rows, stale: WikiText.toLines(rows).text !== b.text };
             } catch { /* no live data: plain-text check */ }
         }));
+        const checks = [];
+        (job.page_edits || []).forEach((p, i) => {
+            if (pageDone(i) || !pageLive[i]) return;
+            const r = WikiText.applyEdits(pageLive[i].rows, p.edits);
+            const conflicts = r.conflicts.map(c => ({ edit: c + 1, reason: r.reasons[c] }));
+            const moved = Object.entries(r.moved).map(([k, to]) => ({ edit: Number(k) + 1, to }));
+            if (pageLive[i].stale || conflicts.length || moved.length)
+                checks.push({ card: i, page: p.page || ('new: ' + p.new_name), stale: pageLive[i].stale, conflicts, moved });
+        });
+        if (checks.length) API.logRunEvent(job.id, 'check', { pages: checks });
         renderPages();
         pagesDialog.showModal();
     }
@@ -1423,8 +1449,18 @@ const _WIKI_FULL_CHARS = 300000;
             }
         }
         await markPage(i, 'published');
+        API.logRunEvent(job.id, 'publish', {
+            card: i, page: b ? b.name : p.new_name, new_page: !b, merged_into: !b && p.written_to !== p.created_id ? p.written_to : null,
+            ticked: idxs.length, of: p.edits.length,
+            line_edits: p.edits.filter(e => e._orig_line !== undefined && e._orig_line !== e.line).length,
+        });
         return true;
     }
+
+    const logBlocked = (i, err) => {
+        const p = job.page_edits[i];
+        API.logRunEvent(job.id, 'publish_blocked', { card: i, page: p.page ? (baseOf(p)?.name || p.page) : p.new_name, message: err.message });
+    };
 
     $('sum-pages-list').addEventListener('click', async e => {
         const btn = e.target.closest('[data-act]');
@@ -1450,9 +1486,14 @@ const _WIKI_FULL_CHARS = 300000;
             if (btn.dataset.act === 'skip') {
                 if (!confirm('Skip this page?\n\nNothing on it changes.')) return;
                 await markPage(i, 'skipped');
+                const sp = job.page_edits[i];
+                API.logRunEvent(job.id, 'skip', { card: i, page: sp.page ? (baseOf(sp)?.name || sp.page) : sp.new_name });
             } else if (!await publishPage(i)) return;
             card.outerHTML = pageCard(job.page_edits[i], i);
-        } catch (err) { say(err.message, true); }
+        } catch (err) {
+            say(err.message, true);
+            if (btn.dataset.act === 'publish') logBlocked(i, err);
+        }
         finally { btn.disabled = false; }
     });
 
@@ -1472,12 +1513,98 @@ const _WIKI_FULL_CHARS = 300000;
                 if (await publishPage(i)) { ok++; card.outerHTML = pageCard(job.page_edits[i], i); }
             } catch (err) {
                 failed++;
+                logBlocked(i, err);
                 const msg = card.querySelector('.sum-page-msg');
                 msg.textContent = err.message; msg.hidden = false; msg.classList.add('login-error');
             }
         }
         note('sum-pages-msg', `Published ${ok} page${ok === 1 ? '' : 's'}.` + (failed ? ` ${failed} need attention (see the red notes).` : ''), failed > 0);
     });
+
+    // ── Run history ───────────────────────────────────────────────────────────
+
+    const historyDialog = $('sum-history-dialog');
+    const money = n => '$' + n.toFixed(2);
+    const runStatus = r => r.stage === 'done' ? 'Finished' : r.status === 'error' ? 'Error'
+        : r.status === 'ready' && r.stage === 'review' ? 'In review' : r.status === 'ready' ? 'Waiting for answers' : 'Running';
+    const runCost = u => u.length ? money(u.reduce((n, x) => n + Number(x.cost_usd || 0), 0)) : '—';
+    let historyRuns = [], historyUsage = [];
+
+    async function openHistory() {
+        if (!campaign) return;
+        $('sum-history-list').innerHTML = '<p class="sum-hint">Loading…</p>';
+        historyDialog.showModal();
+        try {
+            historyRuns = await API.getSummaryRuns(campaign.id, 30);
+            historyUsage = historyRuns.length ? await API.getRunUsage(historyRuns.map(r => r.id)) : [];
+        } catch (e) { $('sum-history-list').innerHTML = `<p class="login-error">${esc(e.message)}</p>`; return; }
+        $('sum-history-list').innerHTML = historyRuns.length ? historyRuns.map(r => {
+            const u = historyUsage.filter(x => x.job_id === r.id);
+            return `<details class="sum-question" data-run="${esc(r.id)}"><summary>${esc(new Date(r.created_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}
+                · ${r.kind === 'import' || r.stage === 'import' ? 'Import' : 'Summary'}
+                · ${esc(r.model_choice === 'sonnet' ? 'Sonnet' : 'Opus')}${r.use_fallback ? ' → fallback' : ''}
+                · ${esc(runStatus(r))} · ${esc(runCost(u))}</summary><div class="sum-history-log"><p class="sum-hint">Loading…</p></div></details>`;
+        }).join('') : '<p class="sum-hint">No runs yet.</p>';
+    }
+
+    const runReport = (r, usage, log, full) => {
+        const edits = r.page_edits || [], applied = r.wiki_applied || {};
+        const rep = {
+            run: { id: r.id, created_at: r.created_at, kind: r.kind, stage: r.stage, status: r.status, error: r.error, model_choice: r.model_choice, use_fallback: r.use_fallback },
+            usage, log,
+            wiki: {
+                cards: edits.length,
+                published: edits.filter((_, i) => applied[i]?.status === 'published').length,
+                skipped: edits.filter((_, i) => applied[i]?.status === 'skipped').length,
+                pending: edits.filter((_, i) => !applied[i]).length,
+                pages: edits.map((p, i) => ({
+                    card: i, page: p.page || null,
+                    new_name: p.page ? undefined : p.new_name, new_category: p.page ? undefined : p.new_category,
+                    edits: p.edits.length,
+                    ops: p.edits.reduce((o, e) => (o[e.op] = (o[e.op] || 0) + 1, o), {}),
+                    status: applied[i]?.status || 'pending',
+                })),
+            },
+            notes: { proposed: (r.reference_edits || []).length, handled: r.reference_proposed != null },
+        };
+        if (full) rep.page_edits_full = edits;
+        return rep;
+    };
+
+    // 'toggle' doesn't bubble, so listen in the capture phase.
+    $('sum-history-list').addEventListener('toggle', async e => {
+        const d = e.target;
+        if (!d.open || d.dataset.loaded || !d.dataset.run) return;
+        d.dataset.loaded = '1';
+        const r = historyRuns.find(x => x.id === d.dataset.run), box = d.querySelector('.sum-history-log');
+        const usage = historyUsage.filter(x => x.job_id === r.id);
+        let log;
+        try { log = await API.getRunLog(r.id); } catch (err) { box.innerHTML = `<p class="login-error">${esc(err.message)}</p>`; d.dataset.loaded = ''; return; }
+        const edits = r.page_edits || [], applied = r.wiki_applied || {};
+        const n = s => edits.filter((_, i) => s === 'pending' ? !applied[i] : applied[i]?.status === s).length;
+        box.innerHTML = `${r.error ? `<p class="login-error">${esc(r.error)}</p>` : ''}
+            <p>Wiki: ${edits.length} card${edits.length === 1 ? '' : 's'} · ${n('published')} published · ${n('skipped')} skipped · ${n('pending')} not reviewed</p>
+            <p>Private notes: ${(r.reference_edits || []).length} proposed · ${r.reference_proposed != null ? 'handled' : 'not handled'}</p>
+            ${usage.length ? `<pre>${esc(usage.map(u => `${u.custom_id || u.kind} ${u.model} ${u.stop_reason || ''} in ${u.input_tokens} out ${u.output_tokens} ${money(Number(u.cost_usd || 0))}`).join('\n'))}</pre>` : ''}
+            <pre>${esc(log.map(l => `${new Date(l.created_at).toLocaleTimeString()} ${l.event} ${JSON.stringify(l.data).slice(0, 300)}`).join('\n') || 'No events logged.')}</pre>
+            <div class="sum-actions"><button type="button" class="sum-secondary" data-act="copy">Copy report for Claude</button>
+            <label class="sum-hint"><input type="checkbox" class="sum-history-full"> Include page edits text</label></div>`;
+        d._report = full => JSON.stringify(runReport(r, usage, log, full), null, 2);
+    }, true);
+
+    $('sum-history-list').addEventListener('click', async e => {
+        const btn = e.target.closest('[data-act="copy"]');
+        if (!btn) return;
+        const d = btn.closest('details');
+        try {
+            await navigator.clipboard.writeText(d._report(d.querySelector('.sum-history-full').checked));
+            btn.textContent = 'Copied!';
+        } catch (err) { btn.textContent = 'Copy failed: ' + err.message; }
+        setTimeout(() => { btn.textContent = 'Copy report for Claude'; }, 1500);
+    });
+
+    guarded($('sum-history-open'), openHistory);
+    $('sum-history-close').addEventListener('click', () => historyDialog.close());
 
     // ── Finish dialog: nothing is lost by accident ────────────────────────────
 
@@ -1546,6 +1673,7 @@ const _WIKI_FULL_CHARS = 300000;
         if ($('sum-finish-go').disabled) return;
         $('sum-finish-go').disabled = true;
         try {
+            API.logRunEvent(job.id, 'finish', { discarded: !$('sum-finish-ack-row').hidden });
             await API.updateSummaryJob(job.id, { stage: 'done', status: 'closed' });
             finishDialog.close();
             job = null;

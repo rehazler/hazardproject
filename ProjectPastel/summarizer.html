@@ -7,7 +7,7 @@
     <meta name="robots" content="noindex">
     <link rel="icon" href="favicon.ico">
     <link href="https://fonts.googleapis.com/css2?family=Spectral:wght@400;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=20261212b">
+    <link rel="stylesheet" href="styles.css?v=20261213b">
 </head>
 <body>
     <div id="navbar-placeholder"></div>
@@ -29,6 +29,7 @@
                 <button id="sum-ref-open" type="button" class="sum-secondary">
                     Private notes <span id="sum-ref-status" class="sum-bar-small"></span>
                 </button>
+                <button id="sum-history-open" type="button" class="sum-secondary">Run history</button>
             </div>
             <div class="sum-cats">
                 <p class="sum-cats-title">Wiki categories Claude reads and updates <span id="sum-cats-count" class="sum-bar-small"></span></p>
@@ -282,6 +283,15 @@
         <p id="sum-pages-msg" class="sum-hint" hidden></p>
     </dialog>
 
+    <dialog id="sum-history-dialog" class="sum-dialog" aria-labelledby="sum-history-title">
+        <header class="sum-dialog-head">
+            <h2 id="sum-history-title">Run history</h2>
+            <button id="sum-history-close" type="button" class="sum-secondary" aria-label="Close">✕</button>
+        </header>
+        <p class="sum-hint">Every summarizer run for this campaign, newest first. Open one to see what happened, then use Copy report to send it to Claude for review.</p>
+        <div id="sum-history-list" class="sum-dialog-scroll"></div>
+    </dialog>
+
     <!-- Finish: shows what is still unsaved before the run is closed. -->
     <dialog id="sum-finish-dialog" class="sum-dialog sum-dialog-small" aria-labelledby="sum-finish-title">
         <header class="sum-dialog-head">
@@ -301,11 +311,11 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <script src="scripts/api-client.js?v=20261212b"></script>
+    <script src="scripts/api-client.js?v=20261213b"></script>
     <script src="scripts/auth.js?v=20261123b"></script>
     <script src="scripts/summarizer-edits.js?v=20261213a"></script>
     <script src="scripts/transcript-clean.js?v=20261124b"></script>
     <script src="scripts/wiki-text.js?v=20261212d"></script>
-    <script src="scripts/summarizer.js?v=20261213a"></script>
+    <script src="scripts/summarizer.js?v=20261213b"></script>
 </body>
 </html>

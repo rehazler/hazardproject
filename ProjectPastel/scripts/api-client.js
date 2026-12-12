@@ -305,11 +305,14 @@ const API = {
 
     // One row per Claude message; message_id makes repeat calls a no-op.
     // cost_usd is computed by the DB.
-    async logAiUsage(kind, message) {
+    // extra: { job_id, custom_id } ties the call to its run (needs migration v8).
+    async logAiUsage(kind, message, extra = {}) {
         const u = message.usage;
         const { error } = await _sb.from('ai_usage').upsert({
             message_id:         message.id,
             kind,
+            ...extra,
+            stop_reason:        message.stop_reason || null,
             batch:              true,
             model:              message.model,
             input_tokens:       u.input_tokens || 0,
@@ -318,6 +321,40 @@ const API = {
             cache_read_tokens:  u.cache_read_input_tokens || 0,
         }, { onConflict: 'message_id', ignoreDuplicates: true });
         if (error) throw new Error(error.message);
+    },
+
+    // ── Run history (summary_run_log, migration v8) ──────────────────────────
+
+    // Never throws: a missing log line must not break a run.
+    async logRunEvent(jobId, event, data = {}) {
+        try {
+            const { error } = await _sb.from('summary_run_log').insert({ job_id: jobId, event, data });
+            if (error) console.warn('[run log]', error.message);
+        } catch (e) { console.warn('[run log]', e); }
+    },
+
+    // Runs of a campaign, newest first, without the heavy text columns.
+    async getSummaryRuns(campaignId, limit = 30) {
+        const { data, error } = await _sb.from('summary_jobs')
+            .select('id, created_at, updated_at, kind, stage, status, error, model_choice, use_fallback, batch_id, wiki_entry_url, page_edits, wiki_applied, reference_edits, reference_proposed')
+            .eq('campaign_id', campaignId).order('created_at', { ascending: false }).limit(limit);
+        if (error) throw new Error(error.message);
+        return data;
+    },
+
+    async getRunLog(jobId) {
+        const { data, error } = await _sb.from('summary_run_log').select('created_at, event, data').eq('job_id', jobId).order('id');
+        if (error) throw new Error(error.message);
+        return data;
+    },
+
+    async getRunUsage(jobIds) {
+        if (!jobIds.length) return [];
+        const { data, error } = await _sb.from('ai_usage')
+            .select('job_id, kind, custom_id, model, stop_reason, input_tokens, output_tokens, cache_read_tokens, cost_usd, created_at')
+            .in('job_id', jobIds).order('created_at');
+        if (error) throw new Error(error.message);
+        return data;
     },
 
     async getCampaignReference(campaignId) {

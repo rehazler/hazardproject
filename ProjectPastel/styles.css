@@ -4654,3 +4654,6 @@ body.wiki-page img.wiki-section-float-img--left {
 .sum-diff-edit:focus { outline: none; border-color: #98e6d6; }
 #sum-final-edit { width: 100%; box-sizing: border-box; font-family: monospace; line-height: 1.5; }
 @media (prefers-reduced-motion: reduce) { .sum-eta-fill { transition: none; } }
+
+.sum-history-log { font-size: 0.85rem; }
+.sum-history-log pre { white-space: pre-wrap; word-break: break-word; font-family: monospace; margin: 0.4rem 0; }
