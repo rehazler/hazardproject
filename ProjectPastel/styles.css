@@ -4545,6 +4545,9 @@ body.wiki-page img.wiki-section-float-img--left {
 }
 .sum-campaign-pick select option { background: #2b1b2e; }
 .sum-bar-small { font-size: 0.75rem; opacity: 0.75; margin-left: 4px; }
+.sum-cats { margin-top: 12px; }
+.sum-cats-list { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0; }
+.sum-cat { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px; cursor: pointer; }
 .sum-usage { text-align: center; color: #d8c8e4; font-size: 0.9rem; }
 .sum-usage progress { width: 100%; height: 10px; accent-color: #98e6d6; }
 .sum-usage p { margin: 4px 0 0; }

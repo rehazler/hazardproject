@@ -60,3 +60,74 @@ const mid = c('so then 1:02:00 1 hour, 2 minutes he left');
 assert.equal(mid.text, 'so then 1:02:00 1 hour, 2 minutes he left');   // mid-line: skipped + flagged
 assert.equal(mid.flags.length, 1);
 console.log('transcript-clean ok');
+
+// ── Wiki page text <-> blocks (scripts/wiki-text.js) ────────────────────────
+const W = createRequire(import.meta.url)('../../scripts/wiki-text.js');
+const page = [
+    { id: 'h', type: 'heading_2', content: { html: 'Bio', color: '#f3b0c3', divider: 'full' } },
+    { id: 'img', type: 'image', content: { url: 'x.png' } },
+    { id: 'p', type: 'paragraph', content: { html: 'A <strong>tall</strong> elf<br>from the north &amp; west.' } },
+    { id: 'l', type: 'bulleted_list', content: { items: ['one', 'two <a href="#">link</a>', 'three'] } },
+    { id: 'pr', type: 'props_block', content: { mode: 'vertical', rows: [{ key: 'Status', value: 'Alive' }] } },
+    { id: 't', type: 'toggle', content: { heading: { html: 'Secrets', level: 3 }, blocks: [{ type: 'paragraph', content: { html: 'hidden' } }] } },
+    { id: 'c', type: 'columns', content: { items: [{ blocks: [{ type: 'paragraph', content: { html: 'left' } }] }, [{ type: 'quote', content: { html: 'right' } }]] } },
+    { id: 'old', type: 'toggle', content: { heading: 'Legacy', body: 'old body' } },
+];
+const L = W.toLines(page);
+assert.equal(L.text, [
+    '# Bio', 'A **tall** elf from the north & west.', '- one', '- two link', '- three',
+    'Status: Alive', '## Secrets', 'hidden', 'left', '> right', '# Legacy',
+].join('\n'));
+assert.equal(L.units[3].rich, true);                       // the link line
+assert.equal(L.units[2].rich, false);
+// no edits: identical blocks
+assert.deepEqual(W.applyEdits(page, []).blocks, page);
+// replace keeps heading style; strips Claude's prefix; untouched rich HTML preserved
+let w = W.applyEdits(page, [
+    { op: 'replace', line: 1, end_line: 1, text: '# Biography' },
+    { op: 'replace', line: 3, end_line: 3, text: '- uno' },
+    { op: 'replace', line: 6, end_line: 6, text: 'Status: Dead' },
+    { op: 'append', line: 9, text: 'side <b>' },
+]);
+assert.deepEqual(w.conflicts, []);
+assert.deepEqual(w.blocks[0].content, { html: 'Biography', color: '#f3b0c3', divider: 'full' });
+assert.deepEqual(w.blocks[3].content.items, ['uno', 'two <a href="#">link</a>', 'three']);
+assert.equal(w.blocks[4].content.rows[0].value, 'Dead');
+assert.equal(w.blocks[6].content.items[0].blocks[0].content.html, 'left side &lt;b&gt;');   // escaped
+assert.equal(w.blocks[1].id, 'img');                       // non-text blocks untouched
+// insert_after: bullets into the same list, prose after the block, into a toggle, at the top
+w = W.applyEdits(page, [
+    { op: 'insert_after', line: 4, text: '- two and a half' },
+    { op: 'insert_after', line: 2, text: 'New fact.\nAnother.' },
+    { op: 'insert_after', line: 7, text: '- first secret' },
+    { op: 'insert_after', line: 0, text: '# Top' },
+]);
+assert.deepEqual(w.conflicts, []);
+assert.equal(w.blocks[0].type, 'heading_2');
+assert.deepEqual(w.blocks[0].content, { html: 'Top' });
+assert.deepEqual(w.blocks[6].content.items, ['one', 'two <a href="#">link</a>', 'two and a half', 'three']);
+assert.deepEqual(w.blocks.slice(4, 6).map(b => b.content.html), ['New fact.', 'Another.']);
+assert.equal(w.blocks[8].content.blocks[0].type, 'bulleted_list');
+// delete items; a list emptied out disappears; multi-line replace in a list adds items
+w = W.applyEdits(page, [{ op: 'delete', line: 3, end_line: 5 }]);
+assert.equal(w.blocks.find(b => b.id === 'l'), undefined);
+w = W.applyEdits(page, [{ op: 'replace', line: 3, end_line: 4, text: '- a\n- b\n- c' }]);
+assert.deepEqual(w.blocks[3].content.items, ['a', 'b', 'c', 'three']);
+// conflicts: cross-type range, read-only legacy toggle, deleting a toggle heading, bad line, overlap
+w = W.applyEdits(page, [
+    { op: 'replace', line: 2, end_line: 3, text: 'x' },
+    { op: 'replace', line: 11, end_line: 11, text: 'y' },
+    { op: 'delete', line: 7, end_line: 7 },
+    { op: 'append', line: 99, text: 'z' },
+    { op: 'replace', line: 9, end_line: 9, text: 'L' },
+    { op: 'append', line: 9, text: 'M' },
+]);
+assert.deepEqual(w.conflicts, [0, 1, 2, 3, 5]);
+assert.deepEqual(W.applyEdits(page, []).blocks, page);     // input never mutated
+console.log('wiki-text ok');
+// review fixes: prop newline stays one line; empty replace = delete; legacy toggle body kept
+const pp = [{ type: 'props_block', content: { rows: [{ key: 'Status', value: 'Alive\nwell' }] } }, { type: 'paragraph', content: { html: 'x' } }];
+assert.equal(W.toLines(pp).text, 'Status: Alive well\nx');
+assert.deepEqual(W.applyEdits(pp, [{ op: 'replace', line: 2, end_line: 2, text: '' }]).blocks.length, 1);
+assert.deepEqual(W.applyEdits(page, [{ op: 'replace', line: 11, end_line: 11, text: 'a\nb' }]).conflicts, [0]);
+console.log('wiki-text review fixes ok');

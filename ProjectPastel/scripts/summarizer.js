@@ -6,8 +6,14 @@
 // refreshes, closed tabs and other devices):
 //   draft   (batch running) -> clarify (editor answers questions)
 //   final   (batch running) -> review  (copy / download / save to wiki,
-//                                       review + save reference doc update)
+//                                       review + publish wiki page changes,
+//                                       review + save private notes update)
+//   import  (batch running) -> review  (old reference doc -> wiki page changes
+//                                       + cleaned private notes; transcript '')
 //   done
+// Claude reads the chosen wiki categories as text (scripts/wiki-text.js) and
+// proposes line edits to the pages; nothing is published until the editor
+// reviews it in "Wiki changes".
 // Claude runs as a Message Batch through workers/summarizer; the API key never
 // reaches the browser. This page parses results and logs usage.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,6 +31,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
     const $ = id => document.getElementById(id);
     const STEPS = ['input', 'wait', 'error', 'clarify', 'review'];
+    const RECAP = /recap|summar|session/i;
+    const isImport = j => !!j && j.transcript === '';
 
     let campaign = null;  // { id, name }
     let job = null;       // summary_jobs row
@@ -39,7 +47,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     function show(step) {
         STEPS.forEach(s => { $('sum-step-' + s).hidden = s !== step; });
         const n = step === 'input' ? 1 : step === 'clarify' ? 2
-            : step === 'review' ? (job?.final_md ? 4 : 3)
+            : step === 'review' ? (job?.final_md || isImport(job) ? 4 : 3)
             : (job?.stage === 'final' ? 2 : 1);   // waiting / error
         document.querySelectorAll('#sum-stepper li').forEach(li => {
             const i = Number(li.dataset.n);
@@ -129,16 +137,24 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     // claiming it first means a second tab (or double click) can never submit
     // the same stage twice and double-bill.
     async function submit(stage, from, extra) {
+        if (job.campaign_id !== campaign?.id) return;   // never mix one campaign's run with another's pages
         const claimed = await API.claimSummaryJob(job.id, from, { stage, status: 'submitting', error: null });
         if (!claimed) { job = await API.getSummaryJob(job.id); render(); return; }
         job = claimed;
         try {
-            const ref = await API.getCampaignReference(campaign.id);
+            const imp = stage === 'import';
+            const [ref, ctx] = await Promise.all([API.getCampaignReference(campaign.id), wikiContext()]);
             const batch = await (await call('/submit', {
-                stage, transcript: job.transcript, reference: ref.content, model: job.model_choice, fallback: job.use_fallback, ...extra,
+                stage, transcript: job.transcript, notes: ref.content, doc: imp ? job.reference_base : undefined,
+                wiki: ctx.pages.map(({ key, name, subtitle, category, text }) => ({ key, name, subtitle, category, text })),
+                categories: ctx.categories, model: job.model_choice, fallback: job.use_fallback, ...extra,
             })).json();
-            // reference_base = the exact text the final pass numbered; its line edits refer to it.
-            job = await API.updateSummaryJob(job.id, { status: 'running', batch_id: batch.id, reference_base: ref.content.trim() });
+            // reference_base / wiki_base = the exact text the final (or import) pass numbered; its line edits refer to it.
+            job = await API.updateSummaryJob(job.id, {
+                status: 'running', batch_id: batch.id,
+                reference_base: imp ? job.reference_base : ref.content.trim(),
+                ...(stage === 'draft' ? {} : { wiki_base: ctx.pages }),
+            });
         } catch (e) {
             job = await API.updateSummaryJob(job.id, { status: 'error', error: e.message });
         }
@@ -214,6 +230,17 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         }
     }
 
+    // One card per existing page: Claude may return several items for the same page.
+    // Their line numbers all refer to the same snapshot, so the edit lists just concatenate.
+    function mergePages(list) {
+        const out = [], seen = new Map();
+        for (const p of list || []) {
+            if (p.page && seen.has(p.page)) seen.get(p.page).edits.push(...p.edits);
+            else { const c = { ...p, edits: [...(p.edits || [])] }; out.push(c); if (p.page) seen.set(p.page, c); }
+        }
+        return out;
+    }
+
     // Turns a batch result into the job's next state.
     async function handleResult(j, result) {
         const fail = error => API.updateSummaryJob(j.id, { status: 'error', error });
@@ -233,7 +260,10 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                 error: 'Claude declined to process this transcript. "Try again" will retry on a different Claude model.',
             });
         }
-        if (msg.stop_reason === 'max_tokens') return fail('Output hit the length limit before finishing. Try splitting the transcript into parts.');
+        if (msg.stop_reason === 'max_tokens') return fail(isImport(j)
+            ? 'The doc was too long to import in one run. Import it in parts: in Private notes, paste one section, import and publish it, '
+              + 'then the next. Each part\'s cleaned notes replace the previous part\'s, so copy the earlier notes into the box before saving.'
+            : 'Output hit the length limit before finishing. Try splitting the transcript into parts.');
 
         let data;
         try { data = JSON.parse(msg.content.filter(b => b.type === 'text').map(b => b.text).join('')); }
@@ -245,78 +275,41 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                 stage: 'clarify', status: 'ready', draft: data.summary_markdown,
                 clarifications: clar, answers: clar.map(() => ''),
             });
-            if (!clar.length) {   // nothing to ask: go straight to the final pass
+            // Nothing to ask: go straight to the final pass, but only while this campaign is
+            // still the one on screen (submit reads the shown campaign's notes and pages).
+            if (!clar.length && campaign?.id === j.campaign_id) {
                 job = next;
                 await submit('final', { stage: 'clarify', status: 'ready' }, { draft: next.draft, answers: [] });
                 return job;
             }
             return next;
         }
+        if (j.stage === 'import') {
+            // The cleaned notes become one change that replaces the whole old doc, so the
+            // usual private notes review (tick / edit / save / skip) handles them.
+            const base = j.reference_base || '', notes = (data.notes_text || '').trim();
+            const reason = 'Cleaned private notes from the import (replaces the old doc)';
+            const n = base ? base.split('\n').length : 0;
+            return API.updateSummaryJob(j.id, {
+                stage: 'review', status: 'ready', page_edits: mergePages(data.page_edits), wiki_applied: {},
+                reference_edits: !notes || notes === base ? []
+                    : [n ? { op: 'replace', line: 1, end_line: n, text: notes, reason } : { op: 'insert_after', line: 0, end_line: 0, text: notes, reason }],
+                reference_proposed: null,
+            });
+        }
         return API.updateSummaryJob(j.id, {
             stage: 'review', status: 'ready',
-            summary_edits: data.summary_edits || [], reference_edits: data.reference_edits || [],
+            // reference_edits: a final batch submitted by the previous worker version, still running at deploy.
+            summary_edits: data.summary_edits || [], reference_edits: data.notes_edits || data.reference_edits || [],
+            page_edits: mergePages(data.page_edits), wiki_applied: {},
             final_md: null, reference_proposed: null,
         });
     }
 
-    // ── Markdown -> wiki blocks / HTML ────────────────────────────────────────
+    // ── Markdown -> wiki blocks / HTML (shared with the page editing, scripts/wiki-text.js) ──
 
-    const inline = s => esc(s)
-        .replace(/`([^`]+)`/g, '<code>$1</code>')
-        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
-
-    // Produces the same block shapes the wiki renderer (supabase-fetch.js) reads.
-    function mdToBlocks(md) {
-        const blocks = [];
-        let list = null, quote = null, para = null;
-        const flush = () => {
-            if (list)  blocks.push(list);
-            if (quote) blocks.push({ type: 'quote', content: { html: quote.join('<br>') } });
-            if (para)  blocks.push({ type: 'paragraph', content: { html: para.join(' ') } });
-            list = quote = para = null;
-        };
-        for (const raw of md.split('\n')) {
-            const line = raw.trim();
-            let m;
-            if (!line) { flush(); continue; }
-            if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
-                flush();
-                const lvl = Math.min(4, Math.max(2, m[1].length + 1)); // wiki has no h1
-                blocks.push({ type: 'heading_' + lvl, content: { html: inline(m[2]) } });
-            } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) {
-                flush(); blocks.push({ type: 'divider', content: {} });
-            } else if ((m = /^>\s?(.*)$/.exec(line))) {
-                if (!quote) { flush(); quote = []; }
-                quote.push(inline(m[1]));
-            } else if ((m = /^([-*+]|\d+\.)\s+(.*)$/.exec(line))) {
-                const type = /\d/.test(m[1]) ? 'numbered_list' : 'bulleted_list';
-                if (!list || list.type !== type) { flush(); list = { type, content: { items: [] } }; }
-                list.content.items.push(inline(m[2]));
-            } else {
-                if (list || quote) flush();
-                (para ||= []).push(inline(line));
-            }
-        }
-        flush();
-        return blocks;
-    }
-
-    function blocksToHtml(blocks) {
-        return blocks.map(b => {
-            const c = b.content;
-            if (b.type.startsWith('heading_')) return `<h${b.type.slice(8)}>${c.html}</h${b.type.slice(8)}>`;
-            if (b.type === 'divider') return '<hr>';
-            if (b.type === 'quote') return `<blockquote>${c.html}</blockquote>`;
-            if (b.type.endsWith('_list')) {
-                const t = b.type === 'numbered_list' ? 'ol' : 'ul';
-                return `<${t}>${c.items.map(i => `<li>${i}</li>`).join('')}</${t}>`;
-            }
-            return `<p>${c.html}</p>`;
-        }).join('');
-    }
-
-    const renderMd = md => blocksToHtml(mdToBlocks(md || ''));
+    const mdToBlocks = WikiText.mdToBlocks;
+    const renderMd = md => WikiText.blocksToHtml(mdToBlocks(md || ''));
     const titleOf  = md => (/^#\s+(.+)$/m.exec(md || '')?.[1] || '').replace(/[*`_]/g, '').trim();
 
     // ── Render current job ────────────────────────────────────────────────────
@@ -345,8 +338,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             $('sum-error-text').textContent = job.error || 'Unknown error.';
             show('error');
         } else if (['running', 'submitting', 'processing', 'new'].includes(job.status)) {
-            $('sum-wait-title').textContent = job.stage === 'draft'
-                ? 'Summarization in progress…' : 'Applying your answers…';
+            $('sum-wait-title').textContent = job.stage === 'import' ? 'Importing the reference doc…'
+                : job.stage === 'draft' ? 'Summarization in progress…' : 'Applying your answers…';
             $('sum-wait-status').textContent = 'Checking…';
             show('wait');
             startWave();
@@ -565,7 +558,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         const ref = await API.getCampaignReference(campaign.id);
         refSaved = ref.content;
         $('sum-ref-text').value = ref.content;
-        $('sum-ref-title').textContent = `Reference doc — ${campaign.name}`;
+        $('sum-ref-title').textContent = `Private notes — ${campaign.name}`;
         $('sum-ref-status').textContent = ref.content
             ? `· ${(ref.content.length / 1024).toFixed(1)} KB`
             : '· none yet';
@@ -589,8 +582,61 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
         note('sum-ref-msg', '');
         await loadReference();
+        await loadWikiCats();
         job = await API.getOpenSummaryJob(c.id);
         render();
+    }
+
+    // ── Wiki categories the summarizer reads and edits ────────────────────────
+    // Chosen per campaign; recap categories are never offered.
+
+    let campCats = [];   // this campaign's categories, recaps left out
+    let catIds = [];     // the chosen ones
+
+    async function loadWikiCats() {
+        const ref = await API.getCampaignReference(campaign.id);
+        campCats = (await API.getCategories(campaign.id)).filter(c => !RECAP.test(c.name));
+        catIds = ref.category_ids
+            ? ref.category_ids.filter(id => campCats.some(c => c.id === id))
+            : campCats.filter(c => /character|npc|location|place|faction|people|creature/i.test(c.name)).map(c => c.id);   // first-time guess
+        renderWikiCats();
+    }
+
+    function renderWikiCats() {
+        $('sum-cats-list').innerHTML = campCats.length
+            ? campCats.map(c => `<label class="sum-cat"><input type="checkbox" value="${c.id}"${catIds.includes(c.id) ? ' checked' : ''}> ${esc(c.name)}</label>`).join('')
+            : '<p class="sum-hint">This campaign has no wiki categories yet.</p>';
+        $('sum-cats-count').textContent = `${catIds.length} of ${campCats.length}`;
+    }
+
+    async function saveWikiCats(ids) {
+        catIds = ids;
+        renderWikiCats();
+        note('sum-cats-msg', '');
+        try { await API.saveCampaignCategories(campaign.id, ids); }
+        catch (e) { note('sum-cats-msg', 'Not saved: ' + e.message, true); }
+    }
+    $('sum-cats-list').addEventListener('change', () =>
+        saveWikiCats([...$('sum-cats-list').querySelectorAll('input:checked')].map(cb => cb.value)));
+    $('sum-cats-all').addEventListener('click', () => saveWikiCats(campCats.map(c => c.id)));
+    $('sum-cats-none').addEventListener('click', () => saveWikiCats([]));
+
+    // The chosen categories' pages as text: [{ key, id, name, subtitle, category, text, rich }].
+    // rich = line numbers whose HTML has formatting a rewrite would lose (links, colour...).
+    async function wikiContext() {
+        const cats = campCats.filter(c => catIds.includes(c.id));
+        const names = new Map(cats.map(c => [c.id, c.name]));
+        const pages = await API.getWikiPages(cats.map(c => c.id));
+        return {
+            categories: cats.map(c => c.name),
+            pages: pages.map((p, i) => {
+                const L = WikiText.toLines(p.blocks);
+                return {
+                    key: 'P' + (i + 1), id: p.id, name: p.name, subtitle: p.subtitle || '', category: names.get(p.category_id),
+                    text: L.text, rich: L.units.flatMap((u, j) => u.rich ? [j + 1] : []),
+                };
+            }),
+        };
     }
 
     const camps = await API.getCampaigns();
@@ -604,7 +650,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
     // Claude's proposed reference changes are "pending" until the editor saves or skips them.
     // reference_proposed is null while pending; once handled it holds the text that was saved.
-    const refPending = () => !!job && job.stage === 'review' && !!job.final_md
+    const refPending = () => !!job && job.stage === 'review' && (!!job.final_md || isImport(job))
         && (job.reference_edits || []).length > 0 && job.reference_proposed == null;
 
     function refView(view) {
@@ -636,7 +682,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
     // Esc, ✕ and any other close route go through here so unsaved edits aren't lost by accident.
     function closeRef() {
-        if (refDirty() && !confirm('You have unsaved changes to the reference doc.\n\nClose without saving them?')) return;
+        if (refDirty() && !confirm('You have unsaved changes to the private notes.\n\nClose without saving them?')) return;
         $('sum-ref-text').value = refSaved;
         refDialog.close();
     }
@@ -649,20 +695,20 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
     // Step 4 → "Reference doc" tab: what is waiting, what is done.
     function updateRefOut() {
-        if (!job || !job.final_md) return;
+        if (!job || (!job.final_md && !isImport(job))) return;
         const n = (job.reference_edits || []).length;
         const tab = $('sum-tab-ref-out');
         if (!n) {
-            tab.textContent = 'Reference doc';
-            $('sum-ref-out-status').textContent = 'Claude proposed no changes to the reference doc this session.';
+            tab.textContent = 'Private notes';
+            $('sum-ref-out-status').textContent = 'Claude proposed no changes to the private notes this time.';
             $('sum-ref-review-open').hidden = true;
         } else if (job.reference_proposed == null) {
-            tab.textContent = `Reference doc (${n} to review)`;
+            tab.textContent = `Private notes (${n} to review)`;
             $('sum-ref-out-status').textContent = `${n} proposed change${n === 1 ? '' : 's'} waiting for your review.`;
             $('sum-ref-review-open').hidden = false;
         } else {
-            tab.textContent = 'Reference doc ✓';
-            $('sum-ref-out-status').textContent = 'Reference doc changes are done. You can still edit the full text from the Reference doc button at the top.';
+            tab.textContent = 'Private notes ✓';
+            $('sum-ref-out-status').textContent = 'Private notes changes are done. You can still edit the full text from the Private notes button at the top.';
             $('sum-ref-review-open').hidden = true;
         }
     }
@@ -673,7 +719,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         $('sum-ref-apply').disabled = $('sum-ref-skip').disabled = true;
         try {
             if (skip) {
-                if (!confirm('Skip all of Claude\'s proposed reference doc changes?\n\nThe reference doc stays as it is.')) return;
+                if (!confirm('Skip all of Claude\'s proposed private notes changes?\n\nThe private notes stay as they are.')) return;
                 job = await API.updateSummaryJob(job.id, { reference_proposed: refSaved });
             } else {
                 const picked = [...document.querySelectorAll('#sum-diff-reference input[data-kind="reference"]:checked')]
@@ -682,7 +728,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
                 const text = SummarizerEdits.apply(job.reference_base || '', picked).text.trim();
                 // Line edits were made against reference_base; warn if the doc was edited since.
                 const current = (await API.getCampaignReference(campaign.id)).content.trim();
-                if (current !== (job.reference_base || '') && !confirm('The reference doc was edited after this run started.\n\n'
+                if (current !== (job.reference_base || '') && !confirm('The private notes differ from the text this run started from.\n\n'
                     + 'Saving replaces it with the original plus your ticked changes, so those later edits would be lost '
                     + '(the old version is still kept in history). Save anyway?')) return;
                 await API.saveCampaignReference(campaign.id, text);
@@ -718,7 +764,27 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         const v = versions.find(x => x.id === $('sum-ref-versions').value);
         if (!v) return;
         $('sum-ref-text').value = v.content;
-        note('sum-ref-msg', 'Version loaded into the editor. Click "Save reference doc" to make it current.');
+        note('sum-ref-msg', 'Version loaded into the editor. Click "Save private notes" to make it current, or "Import into wiki".');
+    });
+
+    // One-time import: an old reference doc becomes wiki page changes plus cleaned private notes.
+    guarded($('sum-ref-import'), async () => {
+        const doc = $('sum-ref-text').value.trim();
+        if (!doc) { note('sum-ref-msg', 'Paste, upload or load the reference doc to import first.', true); return; }
+        if (!catIds.length) { note('sum-ref-msg', 'Choose the wiki categories first (Wiki categories, at the top of the page).', true); return; }
+        if (job || await API.getOpenSummaryJob(campaign.id)) {
+            note('sum-ref-msg', 'Finish or discard the current run first.', true); return;
+        }
+        if (!confirm('Send this text to Claude to sort into wiki pages and private notes?\n\n'
+            + 'Nothing changes on the wiki or in the private notes until you review and publish. Uses some of the monthly credits.')) return;
+        const model_choice = document.querySelector('input[name="sum-model"]:checked')?.value || 'opus';
+        $('sum-ref-text').value = refSaved;   // the import has its own copy; leave the editor clean
+        refDialog.close();
+        askNotify();
+        try {
+            job = await API.createSummaryJob({ campaign_id: campaign.id, transcript: '', reference_base: doc, model_choice, stage: 'import', status: 'new' });
+            await submit('import', { status: 'new' });
+        } catch (e) { note('sum-input-err', e.message, true); }
     });
 
     // ── Step 1: input ─────────────────────────────────────────────────────────
@@ -765,7 +831,8 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         try {
             // updated_at changes on every write, so it acts as a version check.
             const from = { updated_at: job.updated_at };
-            if (job.draft && job.stage !== 'draft') await submit('final', from, { draft: job.draft, answers: answersPayload() });
+            if (isImport(job)) await submit('import', from);
+            else if (job.draft && job.stage !== 'draft') await submit('final', from, { draft: job.draft, answers: answersPayload() });
             else await submit('draft', from);
         } catch (e) { $('sum-error-text').textContent = e.message; }
         finally { $('sum-retry').disabled = false; }
@@ -857,13 +924,15 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
 
     function lineRange(text, a, b) { return text.split('\n').slice(a - 1, b).join('\n'); }
 
-    function renderEditList(listId, countId, base, edits, kind) {
+    // rich: line numbers whose formatting (links, colour...) a replace would lose.
+    function renderEditList(listId, countId, base, edits, kind, rich = []) {
         // Edits that can't apply even when all are selected (bad line numbers / overlaps) are flagged.
         const { conflicts } = SummarizerEdits.apply(base, edits);
         if (countId) $(countId).textContent = edits.length;
         $(listId).innerHTML = edits.length ? edits.map((e, i) => {
             const bad = conflicts.includes(i);
             const last = Math.max(e.end_line || e.line, e.line);
+            const lossy = e.op === 'replace' && rich.some(n => n >= e.line && n <= last);
             const where = e.op === 'insert_after'
                 ? (e.line === 0 ? 'at the top' : `after line ${e.line}`)
                 : e.line === last ? `line ${e.line}` : `lines ${e.line}–${last}`;
@@ -874,7 +943,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             return `<label class="sum-diff-item${bad ? ' is-conflict' : ''}">
                 <input type="checkbox" data-kind="${kind}" data-i="${i}" ${bad ? 'disabled' : 'checked'}>
                 <span class="sum-diff-body">
-                    <span class="sum-diff-meta">${OP_LABEL[e.op] || esc(e.op)} · ${where}${bad ? ' · can\'t apply (overlaps another change or bad line number) — fix by hand after applying' : ''}</span>
+                    <span class="sum-diff-meta">${OP_LABEL[e.op] || esc(e.op)} · ${where}${bad ? ' · can\'t apply (overlaps another change or bad line number) — fix by hand after applying' : ''}${lossy ? ' · links or formatting on this line will be lost' : ''}</span>
                     <span class="sum-diff-reason">${esc(e.reason)}</span>
                     ${ctx ? `<pre class="sum-diff-ctx">${esc(ctx)}</pre>` : ''}
                     ${old ? `<pre class="sum-diff-old">${esc(old)}</pre>` : ''}
@@ -885,16 +954,34 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     }
 
     // Edits to a proposed change are kept on the job, so they survive a refresh and are what gets applied.
+    // kind: 'summary' | 'reference' | 'page-<index into page_edits>'
+    const editsKey = kind => kind.startsWith('page-') ? 'page_edits' : kind + '_edits';
+    const editsOf = kind => kind.startsWith('page-') ? job.page_edits[Number(kind.slice(5))].edits : job[kind + '_edits'];
     const editTimers = {};
-    document.addEventListener('input', e => {
-        const ta = e.target.closest?.('textarea.sum-diff-edit');
-        if (!ta || !job) return;
-        const key = ta.dataset.kind + '_edits';
-        job[key][Number(ta.dataset.i)].text = ta.value;
+    function saveLater(key) {
         clearTimeout(editTimers[key]);
         const id = job.id, arr = job[key];
         editTimers[key] = setTimeout(() => API.updateSummaryJob(id, { [key]: arr })
             .catch(err => console.warn('[summarizer] could not save edit', err)), 800);
+    }
+    document.addEventListener('input', e => {
+        const np = e.target.closest?.('[data-np]');   // new-page name / subtitle fields
+        if (np && job) {
+            job.page_edits[Number(np.dataset.i)][np.dataset.np] = np.value;
+            const card = np.closest('[data-card]');
+            if (np.dataset.np === 'new_name' && card) {
+                const dup = campEntries.find(x => x.name.trim().toLowerCase() === np.value.trim().toLowerCase());
+                card.querySelector('.sum-np-merge').value = dup ? dup.id : '';
+                card.querySelector('.sum-np-dup').hidden = !dup;
+            }
+            saveLater('page_edits');
+            return;
+        }
+        const ta = e.target.closest?.('textarea.sum-diff-edit');
+        if (!ta || !job) return;
+        const key = editsKey(ta.dataset.kind);
+        editsOf(ta.dataset.kind)[Number(ta.dataset.i)].text = ta.value;
+        saveLater(key);
     });
 
     function renderDiff() {
@@ -925,9 +1012,20 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     // ── Step 3b: final output ─────────────────────────────────────────────────
 
     function renderReview() {
-        if (!job.final_md) { renderDiff(); return; }
+        const imp = isImport(job);
+        if (!job.final_md && !imp) { renderDiff(); return; }
         $('sum-diff').hidden = true;
         $('sum-output').hidden = false;
+        // An import has no summary: only its wiki and private notes changes.
+        ['sum-tab-summary', 'sum-tab-wiki', 'sum-diff-back'].forEach(id => { $(id).hidden = imp; });
+        $('sum-output-title').textContent = imp ? 'Import · review and publish' : '4 · Save your summary';
+        updatePagesOut();
+        if (imp) {
+            selectTab($('sum-output'), 'sum-out-pane-pages');
+            updateRefOut();
+            show('review');
+            return;
+        }
         firstTab($('sum-output'));
         summaryExported = false;
         showFinalView();
@@ -1049,6 +1147,211 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
         finally { $('sum-save').disabled = false; }
     });
 
+    // ── Wiki changes: Claude's page edits, reviewed before anything is published ─
+    // job.page_edits[i] = { page: 'P3' | '', new_name, new_category, new_subtitle, edits }
+    // job.wiki_base     = the pages exactly as the final/import pass saw them
+    // job.wiki_applied  = { i: { status: 'published' | 'skipped', at } }, written after each page
+
+    const pagesDialog = $('sum-pages-dialog');
+    let campEntries = [];   // every entry in the campaign: duplicate check + "merge into"
+
+    const baseOf = p => (job.wiki_base || []).find(b => b.key === p.page);
+    const pageDone = i => job.wiki_applied?.[i];
+    const pagesPending = () => !!job && job.stage === 'review' && (job.page_edits || []).some((_, i) => !pageDone(i));
+
+    function updatePagesOut() {
+        const list = job.page_edits || [];
+        const left = list.filter((_, i) => !pageDone(i)).length;
+        $('sum-tab-pages-out').textContent = !list.length ? 'Wiki changes' : left ? `Wiki changes (${left} to review)` : 'Wiki changes ✓';
+        $('sum-pages-out-status').textContent = !list.length ? 'Claude proposed no wiki changes this time.'
+            : left ? `${left} of ${list.length} page${list.length === 1 ? '' : 's'} with proposed changes waiting for your review.`
+            : 'All wiki changes are published or skipped.';
+        $('sum-pages-open').hidden = !list.length;
+    }
+
+    function pageCard(p, i) {
+        const done = pageDone(i);
+        const b = p.page ? baseOf(p) : null;
+        const title = b ? `${esc(b.name)} <span class="sum-hint">· ${esc(b.category)}</span>`
+            : p.page ? `Unknown page ${esc(p.page)}` : `New page <span class="sum-hint">· ${esc(p.new_name)}</span>`;
+        if (done) return `<div class="sum-question"><h3>${title}</h3><p>${done.status === 'published' ? '✓ Published' : 'Skipped'}</p></div>`;
+        if (p.page && !b) {
+            return `<div class="sum-question" data-card="${i}"><h3>${title}</h3><p class="login-error">Claude referred to a page that wasn't sent. Skip it.</p>
+                <div class="sum-actions"><button type="button" class="sum-secondary" data-act="skip">Skip</button></div></div>`;
+        }
+        let fields = '';
+        if (!b) {
+            const dup = campEntries.find(e => e.name.trim().toLowerCase() === p.new_name.trim().toLowerCase());
+            const cat = campCats.find(c => c.name === p.new_category);
+            fields = `
+                <div class="login-field"><label>Page name</label><input type="text" data-np="new_name" data-i="${i}" value="${esc(p.new_name)}"></div>
+                <div class="login-field"><label>Category</label><select class="sum-np-cat">${campCats.map(c =>
+                    `<option value="${c.id}"${cat?.id === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+                <div class="login-field"><label>Subtitle (optional)</label><input type="text" data-np="new_subtitle" data-i="${i}" value="${esc(p.new_subtitle)}"></div>
+                <div class="login-field"><label>Or add this text to the end of an existing page</label><select class="sum-np-merge">
+                    <option value="">No, create a new page</option>${campEntries.map(e =>
+                    `<option value="${e.id}"${dup?.id === e.id ? ' selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
+                <p class="login-error sum-np-dup"${dup ? '' : ' hidden'}>A page with this name already exists, so merging into it is selected. Pick "No" to create a separate page anyway.</p>`;
+        }
+        const lines = b ? (b.text ? b.text.split('\n').length : 0) : null;
+        return `<div class="sum-question" data-card="${i}">
+            <h3>${title}</h3>${fields}
+            <div id="sum-page-edits-${i}" class="sum-diff-list"></div>
+            ${b ? `<div class="sum-actions">
+                <label class="sum-hint">Add a line after line <input type="number" class="sum-add-at" min="0" max="${lines}" value="${lines}"></label>
+                <button type="button" class="sum-secondary" data-act="add">Add a line</button></div>` : ''}
+            <div class="sum-actions">
+                <button type="button" data-act="publish">Publish this page</button>
+                <button type="button" class="sum-secondary" data-act="skip">Skip this page</button>
+            </div>
+            <p class="sum-hint sum-page-msg" hidden></p>
+        </div>`;
+    }
+
+    function renderPageEdits(i) {
+        const p = job.page_edits[i], b = baseOf(p);
+        renderEditList(`sum-page-edits-${i}`, null, b ? b.text : '', p.edits, `page-${i}`, b?.rich || []);
+    }
+
+    function renderPages() {
+        const list = job.page_edits || [];
+        $('sum-pages-list').innerHTML = list.length ? list.map(pageCard).join('') : '<p class="sum-hint">No wiki changes proposed.</p>';
+        list.forEach((_, i) => { if ($(`sum-page-edits-${i}`)) renderPageEdits(i); });
+    }
+
+    async function openPages() {
+        if (pagesDialog.open) return;
+        note('sum-pages-msg', '');
+        campEntries = await API.getCampaignEntryNames(campaign.id).catch(() => []);
+        renderPages();
+        pagesDialog.showModal();
+    }
+    $('sum-pages-open').addEventListener('click', openPages);
+    $('sum-pages-close').addEventListener('click', () => pagesDialog.close());
+    pagesDialog.addEventListener('close', updatePagesOut);
+
+    // Saves page_edits and wiki_base too, so text typed in other cards (still waiting on its
+    // 800 ms save) is kept. Re-reads wiki_applied first so another tab's publishes aren't undone.
+    async function markPage(i, status) {
+        clearTimeout(editTimers.page_edits);
+        const fresh = await API.getSummaryJob(job.id);
+        job = await API.updateSummaryJob(job.id, {
+            page_edits: job.page_edits, wiki_base: job.wiki_base,
+            wiki_applied: { ...(fresh.wiki_applied || {}), ...(job.wiki_applied || {}), [i]: { status, at: new Date().toISOString() } },
+        });
+    }
+
+    // Publishes the ticked changes of one page. Returns false if the editor backed out.
+    // p.written_to / p.created_id make a retry after a failure part way safe: the page is
+    // never written twice and a new page is never created twice.
+    async function publishPage(i) {
+        const p = job.page_edits[i];
+        const card = $('sum-pages-list').querySelector(`[data-card="${i}"]`);
+        if (p.written_to) { await markPage(i, 'published'); return true; }
+        const picked = [...card.querySelectorAll(`#sum-page-edits-${i} input[type="checkbox"]:checked`)].map(cb => p.edits[cb.dataset.i]);
+        if (!picked.length) throw new Error('No changes are ticked on this page. Tick some, or skip the page.');
+        const b = baseOf(p);
+        if (b) {
+            const rows = await API.getEntryBlockRows(b.id);
+            if (WikiText.toLines(rows).text !== b.text) {
+                throw new Error('This page was edited in the wiki after the run started, so the line numbers no longer match. '
+                    + 'Make these changes by hand in the wiki, then skip this page.');
+            }
+            const r = WikiText.applyEdits(rows, picked);
+            if (r.conflicts.length && !confirm(`${r.conflicts.length} of the ticked changes on "${b.name}" can't be placed on the page `
+                + '(they overlap another change or span different kinds of blocks).\n\nPublish the others and leave those out?')) return false;
+            await API.saveBlocksSafe(b.id, r.blocks);
+            p.written_to = b.id;
+        } else {
+            const text = SummarizerEdits.apply('', picked).text.trim();
+            if (!text) throw new Error('The page text is empty.');
+            const mergeId = p.created_id ? '' : card.querySelector('.sum-np-merge').value;
+            if (mergeId) {
+                const rows = await API.getEntryBlockRows(mergeId);
+                const blocks = [...rows, ...mdToBlocks(text)];
+                await API.saveBlocksSafe(mergeId, blocks);
+                p.written_to = mergeId;
+                // Appending at the end shifts no line numbers, so that page's own card stays publishable.
+                const mb = (job.wiki_base || []).find(x => x.id === mergeId);
+                if (mb && mb.text === WikiText.toLines(rows).text) mb.text = WikiText.toLines(blocks).text;
+            } else {
+                let entryId = p.created_id;
+                if (!entryId) {
+                    const name = p.new_name.trim();
+                    const cat = campCats.find(c => c.id === card.querySelector('.sum-np-cat').value);
+                    if (!name) throw new Error('Give the new page a name.');
+                    if (!cat) throw new Error('Pick a category for the new page.');
+                    if (campEntries.some(e => e.name.trim().toLowerCase() === name.toLowerCase())
+                        && !confirm(`A page named "${name}" already exists.\n\nCreate another one with the same name?`)) return false;
+                    const existing = await API.getEntries(cat.id);
+                    const entry = await API.createEntry(cat.id, {
+                        name, subtitle: p.new_subtitle.trim() || null, extra_props: {},
+                        sort_order: existing.reduce((m, e) => Math.max(m, e.sort_order ?? 0), -1) + 1,
+                    });
+                    entryId = p.created_id = entry.id;
+                    campEntries.push({ id: entry.id, name, category_id: cat.id });
+                }
+                await API.saveBlocks(entryId, mdToBlocks(text));   // brand-new page: nothing to lose
+                p.written_to = entryId;
+            }
+        }
+        await markPage(i, 'published');
+        return true;
+    }
+
+    $('sum-pages-list').addEventListener('click', async e => {
+        const btn = e.target.closest('[data-act]');
+        if (!btn || btn.disabled) return;
+        const card = btn.closest('[data-card]');
+        const i = Number(card.dataset.card);
+        const msg = card.querySelector('.sum-page-msg');
+        const say = (t, bad) => { if (msg) { msg.textContent = t; msg.hidden = !t; msg.classList.toggle('login-error', !!bad); } };
+        btn.disabled = true;
+        try {
+            if (btn.dataset.act === 'add') {
+                const p = job.page_edits[i], max = baseOf(p).text ? baseOf(p).text.split('\n').length : 0;
+                const at = Number(card.querySelector('.sum-add-at').value);
+                if (!Number.isInteger(at) || at < 0 || at > max) { say(`Pick a line between 0 and ${max}.`, true); return; }
+                const off = [...card.querySelectorAll(`#sum-page-edits-${i} input[type="checkbox"]:not(:checked)`)].map(cb => cb.dataset.i);
+                p.edits.push({ op: 'insert_after', line: at, end_line: at, text: '- ', reason: 'Added by you' });
+                job = await API.updateSummaryJob(job.id, { page_edits: job.page_edits });
+                renderPageEdits(i);
+                off.forEach(n => { const cb = card.querySelector(`#sum-page-edits-${i} input[data-i="${n}"]`); if (cb) cb.checked = false; });
+                card.querySelector(`#sum-page-edits-${i} textarea[data-i="${p.edits.length - 1}"]`)?.focus();
+                return;
+            }
+            if (btn.dataset.act === 'skip') {
+                if (!confirm('Skip this page?\n\nNothing on it changes.')) return;
+                await markPage(i, 'skipped');
+            } else if (!await publishPage(i)) return;
+            card.outerHTML = pageCard(job.page_edits[i], i);
+        } catch (err) { say(err.message, true); }
+        finally { btn.disabled = false; }
+    });
+
+    const tickPages = on => $('sum-pages-list').querySelectorAll('input[type="checkbox"]:not(:disabled)').forEach(cb => { cb.checked = on; });
+    $('sum-pages-all').addEventListener('click', () => tickPages(true));
+    $('sum-pages-none').addEventListener('click', () => tickPages(false));
+
+    guarded($('sum-pages-publish'), async () => {
+        const todo = (job.page_edits || []).map((_, i) => i).filter(i => !pageDone(i)
+            && $('sum-pages-list').querySelector(`#sum-page-edits-${i} input[type="checkbox"]:checked`));
+        if (!todo.length) { note('sum-pages-msg', 'Nothing ticked is waiting to be published.', true); return; }
+        if (!confirm(`Publish the ticked changes on ${todo.length} page${todo.length === 1 ? '' : 's'} to the public wiki?`)) return;
+        let ok = 0, failed = 0;
+        for (const i of todo) {
+            const card = $('sum-pages-list').querySelector(`[data-card="${i}"]`);
+            try {
+                if (await publishPage(i)) { ok++; card.outerHTML = pageCard(job.page_edits[i], i); }
+            } catch (err) {
+                failed++;
+                const msg = card.querySelector('.sum-page-msg');
+                msg.textContent = err.message; msg.hidden = false; msg.classList.add('login-error');
+            }
+        }
+        note('sum-pages-msg', `Published ${ok} page${ok === 1 ? '' : 's'}.` + (failed ? ` ${failed} need attention (see the red notes).` : ''), failed > 0);
+    });
+
     // ── Finish dialog: nothing is lost by accident ────────────────────────────
 
     const finishDialog = $('sum-finish-dialog');
@@ -1056,17 +1359,23 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     function renderFinish() {
         const wikiSaved = !!job.wiki_entry_url;
         const pending = refPending();
-        const rows = [
+        const pagesLeft = (job.page_edits || []).filter((_, i) => !pageDone(i)).length;
+        const rows = isImport(job) ? [] : [
             { ok: wikiSaved,
               text: wikiSaved ? `Saved to the wiki. <a href="${esc(job.wiki_entry_url)}" target="_blank" rel="noopener">Open it</a>` : 'Not saved to the wiki yet.',
               btn: wikiSaved ? '' : '<button type="button" data-do="wiki">Save to wiki</button>' },
             { ok: summaryExported,
               text: summaryExported ? 'Downloaded or copied.' : 'Not downloaded as a .md file.',
               btn: summaryExported ? '' : '<button type="button" class="sum-secondary" data-do="download">Download .md</button>' },
-            { ok: !pending,
-              text: !pending ? 'Reference doc is up to date.' : `${job.reference_edits.length} proposed reference doc change${job.reference_edits.length === 1 ? '' : 's'} not reviewed.`,
-              btn: pending ? '<button type="button" data-do="ref">Review changes</button>' : '' },
         ];
+        rows.push(
+            { ok: !pagesLeft,
+              text: !pagesLeft ? 'Wiki changes are published or skipped.' : `${pagesLeft} page${pagesLeft === 1 ? '' : 's'} of wiki changes not reviewed.`,
+              btn: pagesLeft ? '<button type="button" data-do="pages">Review wiki changes</button>' : '' },
+            { ok: !pending,
+              text: !pending ? 'Private notes are up to date.' : `${job.reference_edits.length} proposed private notes change${job.reference_edits.length === 1 ? '' : 's'} not reviewed.`,
+              btn: pending ? '<button type="button" data-do="ref">Review changes</button>' : '' },
+        );
         const wasTicked = $('sum-finish-ack').checked;   // keep the box through a re-render
         $('sum-checks').innerHTML = rows.map(r => `<li class="${r.ok ? 'is-ok' : 'is-todo'}">
             <span class="sum-check-text">${r.ok ? '✓' : '✗'} ${r.text}</span>${r.btn}</li>`).join('');
@@ -1078,8 +1387,9 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
     // ticked, which means the editor is deliberately discarding that item. The box outranks the rest.
     function updateFinishBtn() {
         const missing = [];
-        if (!(job.wiki_entry_url || summaryExported)) missing.push('the summary is not saved to the wiki or downloaded');
-        if (refPending()) missing.push('the reference doc changes are not reviewed');
+        if (!isImport(job) && !(job.wiki_entry_url || summaryExported)) missing.push('the summary is not saved to the wiki or downloaded');
+        if (pagesPending()) missing.push('the wiki changes are not reviewed');
+        if (refPending()) missing.push('the private notes changes are not reviewed');
         const unsaved = missing.length > 0;
         $('sum-finish-ack-row').hidden = !unsaved;
         if (!unsaved) $('sum-finish-ack').checked = false;
@@ -1099,6 +1409,7 @@ const _MODEL_KEY = 'ppastel-summarizer-model';
             selectTab($('sum-output'), 'sum-out-pane-wiki');
             $('sum-entry-name').focus();
         } else if (what === 'ref') openRef('changes');
+        else if (what === 'pages') openPages();
     });
 
     $('sum-finish').addEventListener('click', () => { $('sum-finish-ack').checked = false; renderFinish(); finishDialog.showModal(); });

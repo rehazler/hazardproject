@@ -322,9 +322,75 @@ const API = {
 
     async getCampaignReference(campaignId) {
         const { data, error } = await _sb
-            .from('campaign_references').select('content, updated_at').eq('campaign_id', campaignId).maybeSingle();
+            .from('campaign_references').select('content, updated_at, category_ids').eq('campaign_id', campaignId).maybeSingle();
         if (error) throw new Error(error.message);
-        return data || { content: '', updated_at: null };
+        return data || { content: '', updated_at: null, category_ids: null };
+    },
+
+    // Which wiki categories the summarizer reads and edits. Leaves content alone,
+    // so the version trigger keeps no history row for it.
+    async saveCampaignCategories(campaignId, categoryIds) {
+        const { error } = await _sb
+            .from('campaign_references').upsert({ campaign_id: campaignId, category_ids: categoryIds }, { onConflict: 'campaign_id' });
+        if (error) throw new Error(error.message);
+    },
+
+    // Every entry in the chosen categories with all its blocks, uncached (the
+    // summarizer must see the live pages). Blocks are paged: Supabase returns
+    // at most 1000 rows per request.
+    // ponytail: entries are not paged (1000-row cap); page them like blocks if a campaign ever has 1000+ pages.
+    async getWikiPages(categoryIds) {
+        if (!categoryIds.length) return [];
+        const { data: entries, error } = await _sb
+            .from('entries').select('id, name, subtitle, category_id, sort_order').in('category_id', categoryIds).order('sort_order');
+        if (error) throw new Error(error.message);
+        const blocks = [];
+        for (let from = 0; ; from += 1000) {
+            const { data, error: e } = await _sb
+                .from('blocks').select('id, entry_id, type, content, sort_order, entries!inner(category_id)')
+                .in('entries.category_id', categoryIds)
+                .order('entry_id').order('sort_order').order('id')
+                .range(from, from + 999);
+            if (e) throw new Error(e.message);
+            blocks.push(...data);
+            if (data.length < 1000) break;
+        }
+        const byEntry = new Map(entries.map(en => [en.id, { ...en, blocks: [] }]));
+        for (const { entries: _, ...b } of blocks) byEntry.get(b.entry_id)?.blocks.push(b);
+        return [...byEntry.values()];
+    },
+
+    // Names of every entry in a campaign (duplicate check and "merge into" list).
+    async getCampaignEntryNames(campaignId) {
+        const { data, error } = await _sb
+            .from('entries').select('id, name, category_id, categories!inner(campaign_id)')
+            .eq('categories.campaign_id', campaignId).order('name');
+        if (error) throw new Error(error.message);
+        return data.map(({ categories: _, ...e }) => e);
+    },
+
+    async getEntryBlockRows(entryId) {
+        const { data, error } = await _sb
+            .from('blocks').select('id, type, content, sort_order').eq('entry_id', entryId).order('sort_order');
+        if (error) throw new Error(error.message);
+        return data;
+    },
+
+    // Saves a page without the delete-all of saveBlocks: rows keep their ids,
+    // new ones get ids here (a bulk upsert can't mix rows with and without id),
+    // and only then are rows that are no longer used deleted. A failure part
+    // way leaves extra blocks, never lost ones.
+    async saveBlocksSafe(entryId, newBlocks) {
+        const rows = newBlocks.map((b, i) => ({
+            id: b.id || crypto.randomUUID(), entry_id: entryId, type: b.type, content: b.content, sort_order: i,
+        }));
+        const { error } = await _sb.from('blocks').upsert(rows, { onConflict: 'id' });
+        if (error) throw new Error(error.message);
+        // Any other row of this page goes, including rows a concurrent editor save created.
+        const { error: e } = await _sb.from('blocks').delete().eq('entry_id', entryId)
+            .not('id', 'in', `(${rows.map(r => r.id).join(',') || '00000000-0000-0000-0000-000000000000'})`);
+        if (e) throw new Error(e.message);
+        _cacheDel('entry:' + entryId);
     },
 
     // Previous text is kept automatically by a DB trigger.

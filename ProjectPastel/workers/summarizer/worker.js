@@ -18,8 +18,10 @@
 //
 // Routes (all POST, all require the editor's Supabase Bearer token):
 //   /usage    {}                                   -> { percent, resetsOn }
-//   /submit   { stage: 'draft', model, transcript, reference, fallback? }
-//             { stage: 'final', model, transcript, reference, draft, answers, fallback? }
+//   /submit   { stage: 'draft',  model, transcript, notes, wiki, categories, fallback? }
+//             { stage: 'final',  model, transcript, notes, wiki, categories, draft, answers, fallback? }
+//             { stage: 'import', model, doc, wiki, categories, fallback? }
+//             wiki: [{ key, name, subtitle, category, text }] (text = scripts/wiki-text.js toLines)
 //             model: 'opus' | 'sonnet' (defaults to 'opus')
 //                                                  -> Claude batch object (has .id)
 //   /status   { batch_id }                         -> Claude batch object
@@ -45,10 +47,31 @@ const WEB_MODE = `
 # Web mode (overrides file-system instructions above)
 
 You are running inside a website tool, not a file system.
-- The transcript and the campaign reference file (if one exists yet) are provided in the user message. There are no files to open, locate, or write; ignore every instruction about paths, folders and output files.
-- Step 6 (reference file update) happens only when the message asks for it, and is returned as line edits (see the message) instead of writing a file. If no reference file was provided, create one from this session with a single insert at line 0, using the section layout "The Party", then NPCs grouped sensibly, then "Locations".
+- The transcript, the campaign's wiki pages and its private notes are provided in the user message. There are no files to open, locate, or write; ignore every instruction about paths, folders and output files.
+- The "campaign reference file" of this skill is split in two:
+  1. <wiki_pages>: the campaign's public wiki pages for characters, NPCs, locations and similar. They are the name authority for spellings, and Step 6 updates them.
+  2. <private_notes>: editor-only notes for things that do not belong on a public wiki: name pronunciations, misheard or misspelled names and aliases (e.g. "transcript says Kaylee = Cayleigh"), and table or meta notes. Use it as the alias table when reading the transcript. Keep it in exactly this layout:
+     ## Pronunciations & Aliases
+     - Name — note
+     ## Table Notes
+     - note
+     Those "##" headings belong to the private notes only; wiki pages use "#".
+- Step 6 (reference update) happens only when the message asks for it, and is returned as line edits (see the message) instead of writing a file.
 - Follow every other rule (scope, accuracy, chronology, formatting, verification, continuity section) exactly.
-- Whenever you are not confident about something — a misheard or inconsistent name, an unclear speaker, an ambiguous event, a garbled or missing stretch of the transcript, a contradiction with the reference file — do NOT guess silently. Write your best version in the summary and list the point as a clarification so the DM can correct it.`;
+- Whenever you are not confident about something — a misheard or inconsistent name, an unclear speaker, an ambiguous event, a garbled or missing stretch of the transcript, a contradiction with the wiki pages — do NOT guess silently. Write your best version in the summary and list the point as a clarification so the DM can correct it.`;
+
+// Shared by the final pass and the import: how to write onto wiki pages.
+const PAGE_RULES = `How to update wiki pages (page_edits):
+- One page_edits item per page you change. "page" is the page key (e.g. "P3"); its edits use that page's own line numbers.
+- Never rename or move an existing page: for existing pages leave new_name, new_category and new_subtitle empty.
+- A new page has page "" and new_name, new_category (one of the listed categories) and new_subtitle (one short line, may be empty), and exactly one edit: insert_after line 0 with the whole page text. Only create a page for a significant NPC, character or location that has no page yet; check every page name and the private notes aliases first, so a misheard name never becomes a duplicate page.
+- Write in the wiki's style: flat "- " bullets of clean sentences (no nested bullets). Headings use "#" (main section) or "##" (sub-section).
+  - Existing page with headings: put new lines under the heading that fits (insert_after that section's last line).
+  - Existing page with no headings: insert bullets after its last line; do not add headings.
+  - New page: use the sections "# Description", "# Relationships", "# History", "# Status" (leave out any that would be empty).
+- Prefer insert_after and append. Use replace only for a line that is now wrong (e.g. a status change), and delete only for a line that is false. Replacing a line drops any link or colour formatting on it.
+- Pages are public: write in-world facts only, never notes about the transcript or the recording.
+- Each edit's reason is shown to the DM: say what the session (or the doc) showed.`;
 
 const DRAFT_SCHEMA = {
     type: 'object',
@@ -74,7 +97,7 @@ const DRAFT_SCHEMA = {
 
 // Final pass returns line edits, not full rewrites: output tokens (the
 // expensive part) scale with the number of changes, not the document size.
-// Applied in the browser by scripts/summarizer-edits.js.
+// Applied in the browser by scripts/summarizer-edits.js and scripts/wiki-text.js.
 const EDIT_LIST = {
     type: 'array',
     items: {
@@ -91,27 +114,83 @@ const EDIT_LIST = {
     },
 };
 
-const FINAL_SCHEMA = {
+// new_category is limited to the campaign's chosen categories ('' for existing pages).
+const pageEditList = categories => ({
+    type: 'array',
+    items: {
+        type: 'object',
+        properties: {
+            page:         { type: 'string', description: 'Page key such as "P3", or "" for a new page.' },
+            new_name:     { type: 'string' },
+            new_category: { type: 'string', enum: [...new Set(['', ...categories])] },
+            new_subtitle: { type: 'string' },
+            edits:        EDIT_LIST,
+        },
+        required: ['page', 'new_name', 'new_category', 'new_subtitle', 'edits'],
+        additionalProperties: false,
+    },
+});
+
+const finalSchema = categories => ({
     type: 'object',
     properties: {
-        summary_edits:   EDIT_LIST,
-        reference_edits: EDIT_LIST,
+        summary_edits: EDIT_LIST,
+        notes_edits:   EDIT_LIST,
+        page_edits:    pageEditList(categories),
     },
-    required: ['summary_edits', 'reference_edits'],
+    required: ['summary_edits', 'notes_edits', 'page_edits'],
     additionalProperties: false,
-};
+});
+
+const importSchema = categories => ({
+    type: 'object',
+    properties: {
+        page_edits: pageEditList(categories),
+        notes_text: { type: 'string', description: 'The cleaned private notes, complete, in the fixed two-section layout.' },
+    },
+    required: ['page_edits', 'notes_text'],
+    additionalProperties: false,
+});
 
 const numbered = text => text.split('\n').map((l, i) => `${i + 1}| ${l}`).join('\n');
 
+// Draft: names only (enough for spellings, cheap). Final/import: full text, numbered per page.
+// ponytail: every page in the chosen categories is sent, ~100-200 tokens each; a campaign with
+// hundreds of pages costs 30-60k input tokens per final pass. Add a relevance filter if that bites.
+function wikiBlock(wiki, full) {
+    if (!wiki.length) return '<wiki_pages>(no pages yet)</wiki_pages>';
+    const head = p => `${p.key} · ${p.name} (${p.category})${p.subtitle ? ' — ' + p.subtitle : ''}`;
+    const body = full
+        ? wiki.map(p => `=== ${head(p)}\n${p.text ? numbered(p.text) : '(page has no text yet)'}`).join('\n\n')
+        : wiki.map(p => '- ' + head(p)).join('\n');
+    return `<wiki_pages>\n${body}\n</wiki_pages>`;
+}
+
 const EDIT_RULES = `How to return changes — line edits only, never the whole document:
-- Line numbers refer to the numbered <draft> and <campaign_reference> exactly as given. Never renumber; every edit refers to the original numbers, and no two edits may touch the same line (one replace may cover a range).
+- Line numbers refer to the numbered text exactly as given (the <draft>, the <private_notes>, and each wiki page separately). Never renumber; every edit refers to the original numbers, and no two edits may touch the same line (one replace may cover a range).
 - "replace": lines line..end_line become text. Use it only for lines that are actually wrong or need rewording.
-- "delete": remove lines line..end_line (draft only — never delete reference entries; mark them deceased/departed instead).
-- "append": add text to the end of an existing line. Prefer this for adding new session facts to an existing reference entry.
+- "delete": remove lines line..end_line. On wiki pages and private notes delete only what is false; mark departed or dead characters in their status instead.
+- "append": add text to the end of an existing line.
 - "insert_after": add new line(s) after line (0 = top). Use for new entries, bullets or sections.
-- Do not include the "12| " numbering prefix in text. Match the surrounding format and indentation.
+- Do not include the "12| " numbering prefix in text. Match the surrounding format.
 - Every edit has a short reason; cite the clarification number when it comes from a DM answer.
 - If nothing needs to change in a document, return an empty list for it.`;
+
+const IMPORT_PROMPT = `You are importing a TTRPG campaign's old reference document into the campaign's wiki.
+
+The <reference_doc> lists characters, NPCs, locations and other campaign facts. It may be in any format: free text, nested bullets, mixed sections, or the stacked output of several earlier automated runs, so it may repeat or contradict itself. The <wiki_pages> are the campaign's existing public wiki pages, numbered per page.
+
+Sort every fact in the doc into one of two places:
+1. Wiki material — descriptions, relationships, history, status, locations and other in-world facts. Put each on the matching existing page (match names carefully, including misspellings and nicknames), or on a new page in the right category when no page exists. Merge duplicates and drop facts the page already states.
+   - If two facts can both be true at different times (e.g. "alive", then later "dead"), keep both, in order.
+   - Only for a true contradiction use the one that appears later in the doc, and quote both versions in the edit's reason so the DM sees what was dropped.
+2. Private notes — name pronunciations, misheard or misspelled names and aliases, table or meta notes, and anything that is not a fact about the game world. Return them as notes_text: the complete cleaned private notes in exactly this layout (keep a heading even if it is empty):
+## Pronunciations & Aliases
+- Name — note
+## Table Notes
+- note
+
+Nothing in the doc may be lost: every fact goes to a page or to notes_text.`;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -149,42 +228,60 @@ async function usageStatus(env, token) {
 // Builds the Messages request for one stage. No prompt caching: the draft and
 // final stages are usually far more than an hour apart (the DM answers
 // questions in between), so a cache write would cost more than it saves.
+//   body.wiki: [{ key, name, subtitle, category, text }]   body.categories: [name]
+//   body.notes: private notes text (draft/final)           body.doc: reference doc (import)
 function messageParams(body) {
-    const content = [{ type: 'text', text: `<transcript>\n${body.transcript.trim()}\n</transcript>` }];
-    const reference = (body.reference || '').trim();
-    content.push({
-        type: 'text',
-        text: reference ? `<campaign_reference>\n${reference}\n</campaign_reference>` : '<campaign_reference>(none yet)</campaign_reference>'
-    });
+    const wiki = Array.isArray(body.wiki) ? body.wiki : [];
+    const categories = (Array.isArray(body.categories) ? body.categories : []).map(String);
+    const catLine = `Categories for new pages: ${categories.length ? categories.join(', ') : '(none chosen — create no new pages)'}`;
+    const model = (MODELS[body.model] || MODELS.opus)[body.fallback ? 'fallback' : 'main'];
+    const common = { model, max_tokens: 64000, thinking: { type: 'adaptive' } };
 
+    if (body.stage === 'import') {
+        return {
+            ...common,
+            output_config: { effort: 'high', format: { type: 'json_schema', schema: importSchema(categories) } },
+            system: [{ type: 'text', text: IMPORT_PROMPT }],
+            messages: [{ role: 'user', content: [
+                { type: 'text', text: `<reference_doc>\n${body.doc.trim()}\n</reference_doc>` },
+                { type: 'text', text: wikiBlock(wiki, true) },
+                { type: 'text', text: `${catLine}\n\nImport the reference doc: return page_edits for the wiki and the cleaned notes_text.\n\n${PAGE_RULES}\n\n${EDIT_RULES}` },
+            ] }],
+        };
+    }
+
+    const notes = (body.notes || '').trim();
+    const content = [{ type: 'text', text: `<transcript>\n${body.transcript.trim()}\n</transcript>` }];
     let schema;
     if (body.stage === 'draft') {
         schema = DRAFT_SCHEMA;
-        content.push({ type: 'text', text: 'Summarize this session following the skill (skip Step 6). Return the summary and every clarification you need from the DM.' });
+        content.push(
+            { type: 'text', text: notes ? `<private_notes>\n${notes}\n</private_notes>` : '<private_notes>(none yet)</private_notes>' },
+            { type: 'text', text: wikiBlock(wiki, false) },
+            { type: 'text', text: 'Summarize this session following the skill (skip Step 6). Use the wiki page names and the private notes as the name authority. Return the summary and every clarification you need from the DM.' },
+        );
     } else {
-        schema = FINAL_SCHEMA;
+        schema = finalSchema(categories);
         const answers = Array.isArray(body.answers) ? body.answers : [];
         const qa = answers.length
             ? answers.map((a, i) => `${i + 1}. [${a.location || ''}] ${a.question}\n   DM answer: ${a.answer?.trim() || '(no answer — keep your best judgment)'}`).join('\n')
             : '(no clarifications were needed)';
-        // Number the reference for this stage (draft-stage reference stays plain above).
-        if (reference) content[1].text = `<campaign_reference>\n${numbered(reference)}\n</campaign_reference>`;
-        content.push({
-            type: 'text',
-            text: `Here is your draft summary of this session, with line numbers:\n<draft>\n${numbered(body.draft || '')}\n</draft>\n\n`
+        content.push(
+            { type: 'text', text: notes ? `<private_notes>\n${numbered(notes)}\n</private_notes>` : '<private_notes>(none yet)</private_notes>' },
+            { type: 'text', text: wikiBlock(wiki, true) },
+            { type: 'text', text: `${catLine}\n\n`
+                + `Here is your draft summary of this session, with line numbers:\n<draft>\n${numbered(body.draft || '')}\n</draft>\n\n`
                 + `The DM answered your clarification questions:\n<answers>\n${qa}\n</answers>\n\n`
                 + '1. summary_edits: edit the draft so every answer is applied, and fix anything else that re-verifying against the transcript shows is wrong. '
                 + 'Answers may affect several places (e.g. a corrected speaker or name); fix each one.\n'
-                + '2. reference_edits: perform Step 6 on the campaign reference file — add new entries, and append this session\'s new facts '
-                + 'to existing entries, keeping its existing format and every existing entry.\n'
-                + "Treat the DM's answers as authoritative for names and facts.\n\n" + EDIT_RULES,
-        });
+                + '2. page_edits: perform Step 6 on the wiki pages — add this session\'s new facts to existing pages, fix lines the session proved wrong, and create pages for significant new NPCs, characters or locations.\n'
+                + '3. notes_edits: add any new pronunciation, misheard name or alias to the private notes (if the notes are empty, one insert_after 0 with the full two-section layout). Nothing that belongs on the wiki goes here.\n'
+                + "Treat the DM's answers as authoritative for names and facts.\n\n" + PAGE_RULES + '\n\n' + EDIT_RULES },
+        );
     }
 
     return {
-        model: (MODELS[body.model] || MODELS.opus)[body.fallback ? 'fallback' : 'main'],
-        max_tokens: 64000,
-        thinking: { type: 'adaptive' },
+        ...common,
         output_config: { effort: 'high', format: { type: 'json_schema', schema } },
         system: [
             { type: 'text', text: SKILL },
@@ -239,8 +336,10 @@ export default {
         }
 
         if (path === '/submit') {
-            if (body.stage !== 'draft' && body.stage !== 'final') return json({ error: 'Bad stage' }, 400, cors);
-            if (!(body.transcript || '').trim()) return json({ error: 'Transcript is empty.' }, 400, cors);
+            if (!['draft', 'final', 'import'].includes(body.stage)) return json({ error: 'Bad stage' }, 400, cors);
+            if (body.stage === 'import' ? !(body.doc || '').trim() : !(body.transcript || '').trim()) {
+                return json({ error: body.stage === 'import' ? 'The reference doc is empty.' : 'Transcript is empty.' }, 400, cors);
+            }
 
             let usage;
             try { usage = await usageStatus(env, token); }
