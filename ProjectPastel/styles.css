@@ -4717,5 +4717,10 @@ body.wiki-page img.wiki-section-float-img--left {
 /* Small inline number boxes ("after line 12", "Add a line after line") */
 .sum-edit-line, .sum-add-at { width: 4.5em; padding: 2px 6px !important; font-size: 0.85rem !important; border-radius: 6px !important; }
 .sum-page input[type="checkbox"], .sum-dialog input[type="checkbox"] { accent-color: #98e6d6; }
+/* Hide the browser's own up/down spinner on number boxes (it never matches the theme);
+   typing and the keyboard's arrow keys still work. */
+.sum-page input[type="number"], .sum-dialog input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
+.sum-page input[type="number"]::-webkit-inner-spin-button, .sum-page input[type="number"]::-webkit-outer-spin-button,
+.sum-dialog input[type="number"]::-webkit-inner-spin-button, .sum-dialog input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .sum-history-log { font-size: 0.85rem; }
 .sum-history-log pre { white-space: pre-wrap; word-break: break-word; font-family: monospace; margin: 0.4rem 0; }
