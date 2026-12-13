@@ -49,7 +49,7 @@ const API = {
     async getCampaigns() {
         const hit = _cacheGet('campaigns');
         if (hit) return hit;
-        const { data, error } = await _sb.from('campaigns').select('*').order('sort_order');
+        const { data, error } = await _sb.from('campaigns').select('*').order('sort_order').order('created_at');
         if (error) throw new Error(error.message);
         _cacheSet('campaigns', data);
         return data;
@@ -60,7 +60,7 @@ const API = {
         const hit = _cacheGet(key);
         if (hit) return hit;
         const { data, error } = await _sb
-            .from('categories').select('*').eq('campaign_id', campaignId).order('sort_order');
+            .from('categories').select('*').eq('campaign_id', campaignId).order('sort_order').order('created_at');
         if (error) throw new Error(error.message);
         _cacheSet(key, data);
         return data;
@@ -71,7 +71,7 @@ const API = {
         const hit = _cacheGet(key);
         if (hit) return hit;
         const { data, error } = await _sb
-            .from('entries').select('*').eq('category_id', categoryId).order('sort_order');
+            .from('entries').select('*').eq('category_id', categoryId).order('sort_order').order('created_at');
         if (error) throw new Error(error.message);
         _cacheSet(key, data);
         return data;
@@ -94,7 +94,18 @@ const API = {
 
     // ── Write ─────────────────────────────────────────────────────────────────
 
+    // New campaigns, categories and entries go at the end of their list unless a
+    // sort_order is given (without one they all got 0 and landed among other 0s).
+    async _nextSortOrder(table, col, val) {
+        let q = _sb.from(table).select('sort_order').order('sort_order', { ascending: false }).limit(1);
+        if (col) q = q.eq(col, val);
+        const { data, error } = await q;
+        if (error) throw new Error(error.message);
+        return data.length ? (data[0].sort_order ?? 0) + 1 : 0;
+    },
+
     async createCampaign(fields) {
+        if (fields.sort_order == null) fields = { ...fields, sort_order: await this._nextSortOrder('campaigns') };
         const { data, error } = await _sb.from('campaigns').insert(fields).select().single();
         if (error) throw new Error(error.message);
         _cacheDel('campaigns');
@@ -114,6 +125,7 @@ const API = {
     },
 
     async createCategory(campaignId, fields) {
+        if (fields.sort_order == null) fields = { ...fields, sort_order: await this._nextSortOrder('categories', 'campaign_id', campaignId) };
         const { data, error } = await _sb
             .from('categories').insert({ ...fields, campaign_id: campaignId }).select().single();
         if (error) throw new Error(error.message);
@@ -136,6 +148,7 @@ const API = {
     },
 
     async createEntry(categoryId, fields) {
+        if (fields.sort_order == null) fields = { ...fields, sort_order: await this._nextSortOrder('entries', 'category_id', categoryId) };
         const { data, error } = await _sb
             .from('entries').insert({ ...fields, category_id: categoryId }).select().single();
         if (error) throw new Error(error.message);
@@ -406,7 +419,7 @@ const API = {
     async getWikiPages(categoryIds) {
         if (!categoryIds.length) return [];
         const { data: entries, error } = await _sb
-            .from('entries').select('id, name, subtitle, category_id, sort_order').in('category_id', categoryIds).order('sort_order');
+            .from('entries').select('id, name, subtitle, category_id, sort_order').in('category_id', categoryIds).order('sort_order').order('created_at');
         if (error) throw new Error(error.message);
         const blocks = [];
         for (let from = 0; ; from += 1000) {

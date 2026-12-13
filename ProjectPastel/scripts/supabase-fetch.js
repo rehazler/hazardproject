@@ -1015,10 +1015,12 @@ window.WikiSB = {
             });
 
             // Paginate long lists — hide items beyond page size
+            // A just-created entry (WikiSB.focusEntryId) is always revealed, even past "Load more".
+            const focusIdx = entries.findIndex(e => e.id === WikiSB.focusEntryId);
             if (entries.length > PAGE_SIZE) {
                 const allItems = [...area.querySelectorAll('#sb-entry-list li')];
-                let shown = PAGE_SIZE;
-                allItems.forEach((li, i) => { if (i >= PAGE_SIZE) li.hidden = true; });
+                let shown = Math.max(PAGE_SIZE, Math.ceil((focusIdx + 1) / PAGE_SIZE) * PAGE_SIZE);
+                allItems.forEach((li, i) => { if (i >= shown) li.hidden = true; });
 
                 const loadMoreBtn = document.createElement('button');
                 loadMoreBtn.className = 'et-btn wiki-load-more-btn';
@@ -1030,7 +1032,13 @@ window.WikiSB = {
                     if (shown >= entries.length) loadMoreBtn.remove();
                     else loadMoreBtn.textContent = `Load ${Math.min(PAGE_SIZE, entries.length - shown)} more (${entries.length - shown} remaining)`;
                 });
-                area.querySelector('#sb-entry-list').after(loadMoreBtn);
+                if (shown < entries.length) area.querySelector('#sb-entry-list').after(loadMoreBtn);
+            }
+            if (focusIdx >= 0) {
+                WikiSB.focusEntryId = null;
+                const li = area.querySelector(`#sb-entry-list li[data-id="${entries[focusIdx].id}"]`);
+                li?.classList.add('wiki-entry-new');
+                settle(area).then(() => li?.scrollIntoView({ block: 'center', behavior: 'smooth' }));
             }
         }
 
@@ -1045,6 +1053,9 @@ window.WikiSB = {
         WikiSB.state.entryName = entryName || null;
         _pushState();
         showLoading(`Loading ${entryName || 'entry'}…`);
+        // Opened from far down a long list: start at the top of the entry, not mid-page.
+        const top = container.getBoundingClientRect().top;
+        if (top < 0) window.scrollTo({ top: window.scrollY + top - 80 });
 
         let entry;
         try {

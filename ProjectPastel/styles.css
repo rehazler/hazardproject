@@ -2060,6 +2060,8 @@ body.wiki-page img.wiki-entry-thumb {
     align-items: center;
 }
 .wiki-entry-list li[hidden] { display: none; }   /* "Load more" pages the list; display:flex above would override hidden */
+.wiki-entry-list li.wiki-entry-new { animation: wiki-entry-flash 2.4s ease-out; border-radius: 6px; }   /* just created */
+@keyframes wiki-entry-flash { 0%, 35% { background: rgba(152, 230, 214, 0.22); } 100% { background: transparent; } }
 
 .wiki-entry-link {
     flex: 1;

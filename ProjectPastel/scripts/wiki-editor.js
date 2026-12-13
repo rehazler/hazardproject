@@ -1867,6 +1867,7 @@
             const blocksArea = document.getElementById('sb-blocks-area');
             if (!blocksArea) throw new Error('Blocks area not found.');
             blocksArea.innerHTML = '<div id="ej-holder" class="wiki-editor-holder"></div>';
+            blocksArea.classList.add('wiki-pending');   // spinner until the editor has built the whole page
 
             _ejInstance = new EditorJS({
                 holder:      'ej-holder',
@@ -1896,8 +1897,18 @@
                 tunes: ['duplicate'],
             });
 
-            // Wait for the editor to finish initialising before it is usable
+            // Wait for the editor to finish initialising before it is usable. Column and toggle
+            // blocks build their own nested editors afterwards, so also wait until the page stops
+            // changing (quiet for 250 ms, at most 4 s) before revealing it in one piece.
             await _ejInstance.isReady;
+            await new Promise(resolve => {
+                let quiet = setTimeout(done, 250);
+                const cap = setTimeout(done, 4000);
+                const mo = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, 250); });
+                mo.observe(blocksArea, { childList: true, subtree: true, attributes: true });
+                function done() { mo.disconnect(); clearTimeout(quiet); clearTimeout(cap); resolve(); }
+            });
+            blocksArea.classList.remove('wiki-pending');
             setStatus('Ctrl+S to save');
             _isDirty = false;
 
@@ -2137,6 +2148,7 @@
             window.addEventListener('beforeunload', _beforeUnloadHandler);
 
         } catch (e) {
+            document.getElementById('sb-blocks-area')?.classList.remove('wiki-pending');   // never leave it stuck behind the spinner
             setStatus('Editor failed to load: ' + e.message, true);
             _ejInstance   = null;
             _editingEntry = null;
@@ -3975,6 +3987,7 @@
                             extra_props:   full.extra_props   || {},
                         });
                         if (full.blocks?.length) await API.saveBlocks(newRow.id, full.blocks);
+                        WikiSB.focusEntryId = newRow.id;
                         await WikiSB.nav.showEntry(newRow.id, newName);
                     } catch (err) { setStatus('Duplicate failed: ' + err.message, true); }
                 });
@@ -3998,6 +4011,7 @@
             if (!name) return;
             try {
                 const row = await API.createEntry(categoryId, { name: name.trim(), extra_props: {} });
+                WikiSB.focusEntryId = row.id;   // highlighted in the list when you go back
                 await WikiSB.nav.showEntry(row.id, row.name);
             } catch (e) { setStatus('Create failed: ' + e.message, true); }
         });
