@@ -9,5 +9,5 @@ globs = ["**/*.md"]
 fallthrough = true
 
 [vars]
-BILLING_CYCLE_DAY = "1"   # set to the day of month your Max plan renews
+BILLING_CYCLE_DAY = "15"   # set to the day of month your Max plan renews
 SUPABASE_URL = "https://lzvvdjnjgvhdwlimidge.supabase.co"
