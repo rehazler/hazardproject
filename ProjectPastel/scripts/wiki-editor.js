@@ -71,57 +71,8 @@
         return true;
     }
 
-    // ── Cloudinary signed upload ──────────────────────────────────────────────
-    // Credentials never appear here — the Worker signs the request after
-    // verifying the caller holds a valid Supabase editor session.
-
-    const _SIGN_WORKER_URL = 'voidverse-upload-sign.hazardousmadness.workers.dev';
-
-    async function _cloudinaryUpload(file, folder = 'Uncategorized') {
-        // 1. Get the current Supabase session token
-        const session = await API.getSession();
-        if (!session?.access_token) throw new Error('Not logged in');
-
-        // 2. Ask the Worker to sign an upload (verifies editor auth server-side)
-        const sigRes = await fetch(`https://${_SIGN_WORKER_URL}`, {
-            method:  'POST',
-            headers: { 'Authorization': `Bearer ${session.access_token}` },
-        });
-        if (!sigRes.ok) throw new Error('Could not get upload token (' + sigRes.status + ')');
-        const { cloud_name, api_key, signature, timestamp, folder: cloudFolder } = await sigRes.json();
-
-        // 3. Upload directly to Cloudinary using the signed parameters
-        const fd = new FormData();
-        fd.append('file',      file);
-        fd.append('api_key',   api_key);
-        fd.append('timestamp', timestamp);
-        fd.append('signature', signature);
-        fd.append('folder',    cloudFolder);
-        const upRes = await fetch(
-            `https://api.cloudinary.com/v1_1/${cloud_name}/auto/upload`,
-            { method: 'POST', body: fd }
-        );
-        if (!upRes.ok) throw new Error('Upload failed (' + upRes.status + ')');
-        const json = await upRes.json();
-        if (json.error) throw new Error(json.error.message);
-
-        // 4. Save metadata to Supabase media library (await so callers see it immediately; swallow failures)
-        try {
-            await API.createMediaAsset({
-                url:           json.secure_url,
-                public_id:     json.public_id,
-                filename:      file.name || json.original_filename || '',
-                resource_type: json.resource_type || 'image',
-                format:        json.format,
-                bytes:         json.bytes,
-                width:         json.width,
-                height:        json.height,
-                folder,
-            });
-        } catch {}
-
-        return json.secure_url;
-    }
+    // Upload lives in api-client.js (API.uploadMedia) so other pages can use it.
+    const _cloudinaryUpload = (file, folder) => API.uploadMedia(file, folder);
 
     // ── Editor.js lazy loading ────────────────────────────────────────────────
 
@@ -3617,54 +3568,8 @@
     // The entry being dragged from an entry list, so a category pill can accept it as a move.
     let _dragEntry = null;   // { id, name, categoryId }
 
-    function _setupDragSort(containerEl, itemSelector, onReorder, { horizontal = false } = {}) {
-        if (!containerEl) return;
-        let dragSrc = null;
-        let ghost   = null;
-
-        const items       = () => [...containerEl.querySelectorAll(itemSelector)];
-        const removeGhost = () => { ghost?.remove(); ghost = null; };
-
-        // Container handles the actual drop — fires wherever the user releases
-        containerEl.addEventListener('dragover', e => e.preventDefault());
-        containerEl.addEventListener('drop', e => {
-            e.preventDefault();
-            if (!dragSrc) { removeGhost(); return; }
-            if (ghost?.parentNode) ghost.replaceWith(dragSrc);
-            removeGhost();
-            onReorder(items().map(n => n.dataset.id));
-        });
-
-        items().forEach(el => {
-            el.draggable = true;
-            el.addEventListener('dragstart', e => {
-                dragSrc = el;
-                el.classList.add('wiki-dnd-dragging');
-                e.dataTransfer.effectAllowed = 'move';
-                const tag = containerEl.tagName === 'UL' || containerEl.tagName === 'OL' ? 'li' : 'div';
-                ghost = document.createElement(tag);
-                ghost.className = horizontal ? 'wiki-dnd-ghost wiki-dnd-ghost--h' : 'wiki-dnd-ghost';
-                if (horizontal) ghost.style.height = el.offsetHeight + 'px';
-            });
-            el.addEventListener('dragend', () => {
-                el.classList.remove('wiki-dnd-dragging');
-                removeGhost();
-            });
-            el.addEventListener('dragover', e => {
-                e.preventDefault();
-                if (!ghost || !dragSrc || dragSrc === el) return;
-                const rect = el.getBoundingClientRect();
-                if (horizontal) {
-                    if (e.clientX < rect.left + rect.width / 2) el.before(ghost);
-                    else el.after(ghost);
-                } else {
-                    if (e.clientY < rect.top + rect.height / 2) el.before(ghost);
-                    else el.after(ghost);
-                }
-            });
-            el.addEventListener('dragenter', e => e.preventDefault());
-        });
-    }
+    // Shared with livestreams.html: scripts/drag-sort.js
+    const _setupDragSort = setupDragSort;
 
     // ── WikiSB lifecycle hooks ────────────────────────────────────────────────
 

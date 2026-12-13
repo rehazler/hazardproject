@@ -154,14 +154,18 @@ button:hover {
 
 #playlist-list li {
     display: inline-block;
+    width: 180px;          /* every card the same width, whatever the title */
     margin-right: 15px;
     text-align: center;
+    vertical-align: top;   /* covers of different sizes must not shift their row */
 }
 
 
 #playlist-list li img {
-    width: 150px;
+    width: 100%;
     height: auto;
+    aspect-ratio: 16 / 9;  /* every cover the same box; YouTube's 4:3 letterbox bars get cropped */
+    object-fit: cover;
     border-radius: 5px;
     box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
     display: block;
@@ -169,7 +173,14 @@ button:hover {
 }
 
 #playlist-list li span {
-    display: block;
+    display: -webkit-box;  /* titles wrap to at most 2 lines; longer ones end in … */
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    white-space: normal;
+    line-height: 1.25;
+    min-height: 2.5em;     /* 2 lines, so one-line titles take the same space */
     margin-top: 5px;
     font-size: 0.9em;
     font-weight: bold;
@@ -4727,3 +4738,55 @@ body.wiki-page img.wiki-section-float-img--left {
 .sum-dialog input[type="number"]::-webkit-inner-spin-button, .sum-dialog input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .sum-history-log { font-size: 0.85rem; }
 .sum-history-log pre { white-space: pre-wrap; word-break: break-word; font-family: monospace; margin: 0.4rem 0; }
+
+/* Playlist editing (livestreams.html, editors only) */
+#playlist-tools[hidden] { display: none; }   /* .et-btn-row display:flex would override hidden */
+
+#playlist-tools {
+    align-items: center;
+    margin-bottom: 10px;
+}
+
+.pl-ctl {
+    display: flex;
+    justify-content: center;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.pl-ctl .et-btn {
+    padding: 3px 9px;
+    font-size: 0.95rem;
+    color: #f4f4f4;
+    border-color: #7a5a80;
+}
+
+.pl-ctl .et-btn[data-act="edit"] {
+    color: #98e6d6;
+    border-color: #98e6d6;
+    font-weight: 600;
+}
+
+#playlist-form fieldset {
+    border: 1px solid #503554;
+    border-radius: 6px;
+    margin-bottom: 15px;
+    display: grid;
+    gap: 8px;
+}
+
+#playlist-form label {
+    display: grid;
+    gap: 3px;
+    font-size: 0.9rem;
+}
+
+#playlist-form input:not([type="file"]) {
+    padding: 6px 8px;
+    background: #2b1b2e;
+    border: 1px solid #503554;
+    border-radius: 4px;
+    color: #f4f4f4;
+}
+
+#playlist-list.pl-editing li[data-id] { cursor: grab; }

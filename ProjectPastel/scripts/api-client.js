@@ -40,6 +40,9 @@ function _cacheDel(key) {
     try { localStorage.removeItem(_NS + ':' + key); } catch { /* ignore */ }
 }
 
+// Signs Cloudinary uploads after checking the caller's Supabase session.
+const _SIGN_WORKER_URL = 'voidverse-upload-sign.hazardousmadness.workers.dev';
+
 // ── API ───────────────────────────────────────────────────────────────────────
 
 const API = {
@@ -526,6 +529,81 @@ const API = {
         const { data, error } = await _sb.from('summary_jobs').update(fields).eq('id', id).select().single();
         if (error) throw new Error(error.message);
         return data;
+    },
+
+    // ── Cloudinary signed upload ──────────────────────────────────────────────
+    // Credentials never appear here — the Worker signs the request after
+    // verifying the caller holds a valid Supabase editor session.
+
+    // ── Playlists (livestreams.html) — uncached so edits show at once ──────────
+
+    async getPlaylists() {
+        const { data, error } = await _sb.from('playlists').select('*').order('sort_order').order('created_at');
+        if (error) throw new Error(error.message);
+        return data;
+    },
+
+    async createPlaylist(fields) {
+        if (fields.sort_order == null) fields = { ...fields, sort_order: await this._nextSortOrder('playlists') };
+        const { data, error } = await _sb.from('playlists').insert(fields).select().single();
+        if (error) throw new Error(error.message);
+        return data;
+    },
+
+    async updatePlaylist(id, fields) {
+        const { error } = await _sb.from('playlists').update(fields).eq('id', id);
+        if (error) throw new Error(error.message);
+    },
+
+    async deletePlaylist(id) {
+        const { error } = await _sb.from('playlists').delete().eq('id', id);
+        if (error) throw new Error(error.message);
+    },
+
+    async uploadMedia(file, folder = 'Uncategorized') {
+        // 1. Get the current Supabase session token
+        const session = await this.getSession();
+        if (!session?.access_token) throw new Error('Not logged in');
+
+        // 2. Ask the Worker to sign an upload (verifies editor auth server-side)
+        const sigRes = await fetch(`https://${_SIGN_WORKER_URL}`, {
+            method:  'POST',
+            headers: { 'Authorization': `Bearer ${session.access_token}` },
+        });
+        if (!sigRes.ok) throw new Error('Could not get upload token (' + sigRes.status + ')');
+        const { cloud_name, api_key, signature, timestamp, folder: cloudFolder } = await sigRes.json();
+
+        // 3. Upload directly to Cloudinary using the signed parameters
+        const fd = new FormData();
+        fd.append('file',      file);
+        fd.append('api_key',   api_key);
+        fd.append('timestamp', timestamp);
+        fd.append('signature', signature);
+        fd.append('folder',    cloudFolder);
+        const upRes = await fetch(
+            `https://api.cloudinary.com/v1_1/${cloud_name}/auto/upload`,
+            { method: 'POST', body: fd }
+        );
+        if (!upRes.ok) throw new Error('Upload failed (' + upRes.status + ')');
+        const json = await upRes.json();
+        if (json.error) throw new Error(json.error.message);
+
+        // 4. Save metadata to Supabase media library (await so callers see it immediately; swallow failures)
+        try {
+            await this.createMediaAsset({
+                url:           json.secure_url,
+                public_id:     json.public_id,
+                filename:      file.name || json.original_filename || '',
+                resource_type: json.resource_type || 'image',
+                format:        json.format,
+                bytes:         json.bytes,
+                width:         json.width,
+                height:        json.height,
+                folder,
+            });
+        } catch {}
+
+        return json.secure_url;
     },
 
     async getSession() {

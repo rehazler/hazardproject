@@ -6,7 +6,7 @@
     <title>Voidverse | Livestreams & Playlists</title>
     <link href="https://fonts.googleapis.com/css2?family=Spectral:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="icon" href="favicon.ico">
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=20261213l">
 </head>
 <body>
     <div id="navbar-placeholder"></div>
@@ -14,21 +14,29 @@
     <header>
         <h1>Livestreams & Playlists</h1>
     </header>
-    <main>
-        <section>
-            <h2>Livestream</h2>
-            <p>Catch my live streams directly here:</p>
-            <div class="embed-container">
-                <iframe
-                    src="https://player.twitch.tv/?channel=voiddoll&parent=themadhazard.com&parent=localhost&parent=127.0.0.1"
-                    allowfullscreen>
-                </iframe>
-            </div>
-        </section>
-
+    <!-- wiki-pending: spinner until playlists.js has the live status and the playlists -->
+    <main class="wiki-pending">
         <section>
             <h2>My Playlists</h2>
             <p>Click a playlist to start watching:</p>
+            <div id="playlist-tools" class="et-btn-row" hidden>
+                <button type="button" class="et-btn" data-act="toggle">✏ Edit playlists</button>
+                <button type="button" class="et-btn" data-act="add" hidden>+ Add playlist</button>
+                <span id="playlist-status" class="et-status"></span>
+            </div>
+            <form id="playlist-form" hidden>
+                <fieldset>
+                    <legend>Add playlist</legend>
+                    <label>Title <input name="title" required></label>
+                    <label>YouTube playlist link or ID <input name="youtube" required placeholder="https://www.youtube.com/playlist?list=…"></label>
+                    <label>Cover image URL <input name="cover" placeholder="https://i.ytimg.com/vi/VIDEO_ID/hqdefault.jpg"></label>
+                    <label>…or upload a cover <input type="file" name="upload" accept="image/*"></label>
+                    <div class="et-btn-row">
+                        <button type="submit" class="et-btn">✓ Save</button>
+                        <button type="button" class="et-btn" data-act="cancel">✗ Cancel</button>
+                    </div>
+                </fieldset>
+            </form>
             <div class="playlist-container">
                 <ul id="playlist-list">
                     <li>
@@ -158,22 +166,26 @@
                 </iframe>
             </div>
         </section>
+
+        <!-- Shown after the playlists; playlists.js moves it to the top while the stream is live. -->
+        <section id="livestream-section">
+            <h2>Livestream</h2>
+            <p>Catch my live streams directly here:</p>
+            <div class="embed-container">
+                <iframe
+                    src="https://player.twitch.tv/?channel=voiddoll&parent=themadhazard.com&parent=localhost&parent=127.0.0.1"
+                    allowfullscreen>
+                </iframe>
+            </div>
+        </section>
     </main>
     <footer>
         <p>&copy; 2026 VoidDoll. All rights reserved.</p>
     </footer>
-    <script>
-        document.getElementById('playlist-list').addEventListener('click', function (event) {
-            event.preventDefault();
-            const link = event.target.closest('a');
-            if (!link) return;
-            const playlistId = link.getAttribute('data-playlist-id');
-            if (playlistId) {
-                document.getElementById('youtube-player').src = `https://www.youtube.com/embed/videoseries?list=${playlistId}`;
-                document.querySelectorAll('#playlist-list a').forEach(a => a.classList.remove('active'));
-                link.classList.add('active');
-            }
-        });
-    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="scripts/api-client.js?v=20261213d"></script>
+    <script src="scripts/auth.js"></script>
+    <script src="scripts/drag-sort.js?v=20261213a"></script>
+    <script src="scripts/playlists.js?v=20261213e"></script>
 </body>
 </html>

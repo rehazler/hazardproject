@@ -285,6 +285,8 @@ async function init() {
     // Always check live status so the navbar indicator is accurate on every page load
     const isLive = await checkTwitchLive();
     updateNavLiveIndicator(isLive);
+    // livestreams.html (playlists.js) waits for this to order its sections
+    document.dispatchEvent(new CustomEvent('twitch-live-checked', { detail: isLive }));
 
     if (isPromptDone()) {
         // Restore last known state without re-prompting
