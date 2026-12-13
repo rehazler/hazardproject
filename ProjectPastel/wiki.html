@@ -4,27 +4,42 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Voidverse | Campaign Wiki</title>
-    <link href="https://fonts.googleapis.com/css2?family=Spectral:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="icon" href="favicon.ico">
-    <link rel="stylesheet" href="styles.css">
+    <link href="https://fonts.googleapis.com/css2?family=Spectral:wght@400;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css?v=20261213i">
 </head>
 <body class="wiki-page">
     <div id="navbar-placeholder"></div>
     <script src="scripts/navbar.js"></script>
+
     <header>
         <h1>Campaign Wiki</h1>
+        <p>Explore the lore of the Voidverse</p>
     </header>
+
     <main>
+        <nav id="wiki-breadcrumb" hidden></nav>
         <div id="wiki-container">
+            <!-- Content rendered by supabase-fetch.js -->
             <div class="wiki-loading">
                 <div class="wiki-spinner"></div>
-                <p>Loading campaigns…</p>
+                <p>Connecting…</p>
             </div>
         </div>
     </main>
-    <script src="scripts/voidiverse-fetch.js"></script>
+
     <footer>
         <p>&copy; 2026 VoidDoll. All rights reserved.</p>
     </footer>
+
+    <!-- Supabase JS SDK must load before api-client.js -->
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+    <!-- Load order matters: api-client → auth → supabase-fetch → wiki-editor -->
+    <script src="scripts/api-client.js?v=20261213c"></script>
+    <script src="scripts/auth.js"></script>
+    <script src="scripts/supabase-fetch.js?v=20261213c"></script>
+    <script src="scripts/wiki-text.js?v=20261213e"></script>
+    <script src="scripts/wiki-editor.js?v=20261213g"></script>
 </body>
 </html>

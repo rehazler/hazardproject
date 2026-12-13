@@ -1269,7 +1269,7 @@ const _WIKI_FULL_CHARS = 300000;
             if (blocks[0]?.type === 'heading_2' && titleOf(job.final_md)) blocks.shift();
             await API.saveBlocks(entry.id, blocks);
 
-            const url = `wiki-supabase.html?campaign=${encodeURIComponent(campaign.name)}&category=${encodeURIComponent(catName)}&entry=${entry.id}`;
+            const url = `wiki.html?campaign=${encodeURIComponent(campaign.name)}&category=${encodeURIComponent(catName)}&entry=${entry.id}`;
             job = await API.updateSummaryJob(job.id, { wiki_entry_url: url });
             showSaved();
             await loadCategories();

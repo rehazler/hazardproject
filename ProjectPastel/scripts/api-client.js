@@ -12,7 +12,7 @@
 const SUPABASE_URL      = 'https://lzvvdjnjgvhdwlimidge.supabase.co';       // e.g. https://lzvvdjnjgvhdwlimidge.supabase.co
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx6dnZkam5qZ3ZoZHdsaW1pZGdlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzM4NzA5MTcsImV4cCI6MjA4OTQ0NjkxN30._dGX6vNtk_8JgLy4lIoolTCVryMRIeIUGEvDZsnWOUY';  // starts with eyJ...
 
-// Supabase JS client — loaded via CDN in wiki-supabase.html and login.html
+// Supabase JS client — loaded via CDN in wiki.html and login.html
 const _sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // ── Cache ─────────────────────────────────────────────────────────────────────

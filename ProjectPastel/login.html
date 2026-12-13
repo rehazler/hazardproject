@@ -56,7 +56,7 @@
                 <button type="submit" id="login-btn">Sign In</button>
             </form>
             <p class="login-back">
-                <a href="wiki-supabase.html">← Back to Wiki</a>
+                <a href="wiki.html">← Back to Wiki</a>
             </p>
         </section>
     </main>
@@ -73,7 +73,7 @@
         await auth.init();
         // Already logged in — send straight to the wiki
         if (auth.isEditor()) {
-            window.location.replace('wiki-supabase.html');
+            window.location.replace('wiki.html');
             return;
         }
 
@@ -91,7 +91,7 @@
                     document.getElementById('l-email').value.trim(),
                     document.getElementById('l-pass').value
                 );
-                window.location.replace('wiki-supabase.html');
+                window.location.replace('wiki.html');
             } catch (err) {
                 errEl.textContent = err.message || 'Login failed. Check your credentials.';
                 errEl.hidden  = false;

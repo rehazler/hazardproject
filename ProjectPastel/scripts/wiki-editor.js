@@ -2,7 +2,7 @@
 // wiki-editor.js — Inline WYSIWYG editor for the Supabase wiki
 // Depends on: api-client.js, auth.js, supabase-fetch.js (WikiSB)
 //
-// Load order in wiki-supabase.html:
+// Load order in wiki.html:
 //   1. api-client.js   2. auth.js   3. supabase-fetch.js   4. wiki-editor.js
 //
 // WikiSB is defined synchronously by supabase-fetch.js. By the time this
