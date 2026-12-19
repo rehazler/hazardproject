@@ -168,6 +168,7 @@ const _WIKI_FULL_CHARS = 300000;
     // the same stage twice and double-bill.
     async function submit(stage, from, extra) {
         if (job.campaign_id !== campaign?.id) return;   // never mix one campaign's run with another's pages
+        if (stage === 'final' && wrongCampaignHeld()) throw new Error('Confirm the campaign first (see the warning above).');
         const claimed = await API.claimSummaryJob(job.id, from, { stage, status: 'submitting', error: null });
         if (!claimed) { job = await API.getSummaryJob(job.id); render(); return; }
         job = claimed;
@@ -179,6 +180,7 @@ const _WIKI_FULL_CHARS = 300000;
             const docParts = imp ? SummarizerEdits.splitDoc(job.reference_base, _IMPORT_PART_CHARS) : null;
             const batch = await (await call('/submit', {
                 stage, transcript: job.transcript, notes: ref.content,
+                campaign: campaign.name, other_campaigns: camps.filter(c => c.id !== campaign.id).map(c => c.name),
                 ...(imp ? { parts: docParts.map(text => ({ text, wiki: toWire(boundPages(ctx.pages, text)) })) } : { wiki: toWire(pages) }),
                 categories: ctx.categories, category_props: ctx.category_props, all_categories: ctx.all_categories, model: job.model_choice, fallback: job.use_fallback, ...extra,
             })).json();
@@ -320,10 +322,12 @@ const _WIKI_FULL_CHARS = 300000;
             const next = await API.updateSummaryJob(j.id, {
                 stage: 'clarify', status: 'ready', draft: data.summary_markdown,
                 clarifications: clar, answers: clar.map(() => ''),
+                ...(data.campaign_match ? { campaign_check: data.campaign_match } : {}),
             });
             // Nothing to ask: go straight to the final pass, but only while this campaign is
-            // still the one on screen (submit reads the shown campaign's notes and pages).
-            if (!clar.length && campaign?.id === j.campaign_id) {
+            // still the one on screen (submit reads the shown campaign's notes and pages), and
+            // never when Claude thinks this is another campaign's session.
+            if (!clar.length && campaign?.id === j.campaign_id && data.campaign_match?.verdict !== 'mismatch') {
                 job = next;
                 await submit('final', { stage: 'clarify', status: 'ready' }, { draft: next.draft, answers: [] });
                 return job;
@@ -654,6 +658,7 @@ const _WIKI_FULL_CHARS = 300000;
         try { await loadCampaign(id); }
         finally { if (!hold) pageEl.classList.remove('wiki-pending'); }
     }
+    const runLabel = () => `Summarize for ${campaign.name}`;
     async function loadCampaign(id) {
         const camps = await API.getCampaigns();
         const c = camps.find(x => x.id === id) || camps[0];
@@ -666,7 +671,13 @@ const _WIKI_FULL_CHARS = 300000;
         history.replaceState(null, '', url);
 
         note('sum-ref-msg', '');
-        [, , job] = await Promise.all([loadReference(), loadWikiCats(), API.getOpenSummaryJob(c.id)]);
+        $('sum-camp-warn').hidden = true;
+        $('sum-run').textContent = runLabel();
+        $('sum-pages-title').textContent = `Wiki changes — ${c.name}`;
+        $('sum-pages-publish').textContent = `Publish all ticked to ${c.name}`;
+        const [, , open] = await Promise.all([loadReference(), loadWikiCats(), API.getOpenSummaryJob(c.id)]);
+        if (campaign.id !== c.id) return;   // another campaign was picked while this one loaded
+        job = open;
         render();
     }
 
@@ -884,7 +895,9 @@ const _WIKI_FULL_CHARS = 300000;
         if (job || await API.getOpenSummaryJob(campaign.id)) {
             note('sum-ref-msg', 'Finish or discard the current run first.', true); return;
         }
-        if (!confirm('Send this text to Claude to sort into wiki pages and private notes?\n\n'
+        const wrong = await findWrongCampaign(doc);
+        if (wrong && !confirm(`${wrongText(wrong)}\n\nImport into "${campaign.name}" anyway?`)) return;
+        if (!confirm(`Send this text to Claude to sort into wiki pages and private notes for "${campaign.name}"?\n\n`
             + 'Nothing changes on the wiki or in the private notes until you review and publish. Uses some of the monthly credits.')) return;
         const model_choice = document.querySelector('input[name="sum-model"]:checked')?.value || 'opus';
         $('sum-ref-text').value = refSaved;   // the import has its own copy; leave the editor clean
@@ -910,14 +923,45 @@ const _WIKI_FULL_CHARS = 300000;
         note('sum-clean-msg', `Cleaned ${r.converted} timestamps.` + (r.flags.length ? ` Check ${r.flags.length}: ${r.flags.slice(0, 5).join('; ')}${r.flags.length > 5 ? '; …' : ''}` : ''), r.flags.length > 0);
     });
 
-    $('sum-run').addEventListener('click', async () => {
+    // Wrong-campaign check, before anything is sent: does the text name another campaign's
+    // pages more than this one's? Returns { id, name, score, current } or null. A failed
+    // lookup never blocks a run (Claude checks again in the draft).
+    async function findWrongCampaign(text) {
+        try {
+            const names = (await API.getAllEntryNames()).filter(e => !RECAP.test(e.category));
+            const r = SummarizerEdits.wrongCampaign(text, names, campaign.id);
+            const c = r && camps.find(x => x.id === r.best);
+            return c ? { id: c.id, name: c.name, score: r.score, current: r.current } : null;
+        } catch (e) { console.warn('[summarizer] campaign check failed', e); return null; }
+    }
+    const wrongText = w => `This looks like a "${w.name}" session, not "${campaign.name}". `
+        + `It mentions ${w.score} names from the ${w.name} wiki and ${w.current} from ${campaign.name}.`;
+
+    $('sum-camp-switch').addEventListener('click', e => selectCampaign(e.target.dataset.id));   // the transcript stays in the box
+    $('sum-camp-keep').addEventListener('click', () => startRun(true));
+    $('sum-transcript').addEventListener('input', () => { $('sum-camp-warn').hidden = true; });
+    $('sum-run').addEventListener('click', () => startRun(false));
+
+    async function startRun(confirmed) {
         const transcript = $('sum-transcript').value.trim();
         if (!transcript) { note('sum-input-err', 'Paste or upload a transcript first.', true); return; }
+        if ($('sum-run').disabled) return;
         note('sum-input-err', '');
-        $('sum-run').disabled = true;
-        $('sum-run').textContent = 'Submitting…';
-        askNotify();
+        $('sum-camp-warn').hidden = true;
+        $('sum-run').disabled = $('sum-campaign').disabled = true;   // the campaign can't change under a run being submitted
+        $('sum-run').textContent = confirmed ? 'Submitting…' : 'Checking…';
         try {
+            const wrong = confirmed ? null : await findWrongCampaign(transcript);
+            if (wrong) {
+                $('sum-camp-warn-text').textContent = wrongText(wrong);
+                $('sum-camp-switch').textContent = `Switch to ${wrong.name}`;
+                $('sum-camp-switch').dataset.id = wrong.id;
+                $('sum-camp-keep').textContent = `It really is ${campaign.name}, summarize`;
+                $('sum-camp-warn').hidden = false;
+                return;
+            }
+            $('sum-run').textContent = 'Submitting…';
+            askNotify();
             // Another tab may already have started a run for this campaign.
             const open = await API.getOpenSummaryJob(campaign.id);
             if (open) { job = open; render(); return; }
@@ -928,8 +972,11 @@ const _WIKI_FULL_CHARS = 300000;
             $('sum-transcript').value = '';
         } catch (e) {
             note('sum-input-err', e.message, true);
-        } finally { $('sum-run').disabled = false; $('sum-run').textContent = 'Summarize'; }
-    });
+        } finally {
+            $('sum-run').disabled = $('sum-campaign').disabled = false;
+            $('sum-run').textContent = runLabel();
+        }
+    }
 
     // ── Waiting / error ───────────────────────────────────────────────────────
 
@@ -978,7 +1025,49 @@ const _WIKI_FULL_CHARS = 300000;
 
     const answersPayload = () => (job.clarifications || []).map((c, i) => ({ ...c, answer: job.answers?.[i] || '' }));
 
+    // Claude's own check, returned with the draft. A mismatch holds the final pass (and so every
+    // wiki change) until the editor confirms the campaign.
+    const wrongCampaignHeld = () => job?.campaign_check?.verdict === 'mismatch' && !job.campaign_check.confirmed;
+    const likelyCampaign = () => camps.find(c => c.id !== campaign.id
+        && c.name.trim().toLowerCase() === (job.campaign_check?.likely_campaign || '').trim().toLowerCase());
+
+    function renderCampaignCheck() {
+        const c = job.campaign_check, bad = c?.verdict === 'mismatch', other = bad && likelyCampaign();
+        $('sum-check').hidden = !c || c.verdict === 'match';
+        if ($('sum-check').hidden) { $('sum-finalize').disabled = false; return; }
+        $('sum-check-text').textContent = (bad
+            ? `Claude thinks this session is not from "${campaign.name}"${other ? ` but from "${other.name}"` : ''}. `
+            : `Claude could not tell whether this session is from "${campaign.name}". `) + (c.reason || '');
+        $('sum-check-ack-row').hidden = !bad;
+        $('sum-check-ack').checked = !!c.confirmed;
+        $('sum-check-ack-text').textContent = `This transcript really is from ${campaign.name}.`;
+        $('sum-check-move').hidden = !other;
+        if (other) $('sum-check-move').textContent = `Start over in ${other.name}`;
+        $('sum-finalize').disabled = wrongCampaignHeld();
+    }
+    $('sum-check-ack').addEventListener('change', async e => {
+        const confirmed = e.target.checked;
+        try { job = await API.updateSummaryJob(job.id, { answers: job.answers, campaign_check: { ...job.campaign_check, confirmed } }); }
+        catch (err) { note('sum-clarify-err', err.message, true); }
+        renderCampaignCheck();
+    });
+    // Discards this run and puts its transcript in the right campaign's box, ready to run.
+    guarded($('sum-check-move'), async () => {
+        const to = likelyCampaign(), transcript = job.transcript;
+        if (!to) return;
+        if (await API.getOpenSummaryJob(to.id)) {
+            note('sum-clarify-err', `${to.name} already has an unfinished run. Finish or discard that one first.`, true); return;
+        }
+        if (!confirm(`Discard this run and start over in "${to.name}"?\n\nThe transcript is kept; this draft and your answers are dropped.`)) return;
+        clearTimeout(saveAnswersTimer);
+        API.logRunEvent(job.id, 'finish', { discarded: true, moved_to: to.name });
+        await API.updateSummaryJob(job.id, { stage: 'done', status: 'closed' });
+        await selectCampaign(to.id);
+        $('sum-transcript').value = transcript;
+    });
+
     function renderClarify() {
+        renderCampaignCheck();
         $('sum-draft').innerHTML = renderMd(job.draft);
         $('sum-clarify-count').textContent = job.clarifications.length;
         $('sum-questions').innerHTML = job.clarifications.map((c, i) => `
@@ -1012,7 +1101,7 @@ const _WIKI_FULL_CHARS = 300000;
             await API.updateSummaryJob(job.id, { answers: job.answers });
             await submit('final', { stage: 'clarify', status: 'ready' }, { draft: job.draft, answers: answersPayload() });
         } catch (e) { note('sum-clarify-err', e.message, true); }
-        finally { $('sum-finalize').disabled = false; $('sum-finalize').textContent = 'Create final summary'; }
+        finally { $('sum-finalize').disabled = wrongCampaignHeld(); $('sum-finalize').textContent = 'Create final summary'; }
     });
 
     // ── Step 3: review ────────────────────────────────────────────────────────
@@ -1232,11 +1321,11 @@ const _WIKI_FULL_CHARS = 300000;
     }
 
     function showSaved() {
-        if (!job.wiki_entry_url) { note('sum-save-msg', ''); $('sum-save').textContent = 'Create wiki entry'; return; }
+        if (!job.wiki_entry_url) { note('sum-save-msg', ''); $('sum-save').textContent = `Create entry in ${campaign.name}`; return; }
         $('sum-save-msg').hidden = false;
         $('sum-save-msg').classList.remove('login-error');
         $('sum-save-msg').innerHTML = `Saved. <a href="${esc(job.wiki_entry_url)}">Open it in the wiki →</a>`;
-        $('sum-save').textContent = 'Save another copy';
+        $('sum-save').textContent = `Save another copy to ${campaign.name}`;
     }
 
     $('sum-save').addEventListener('click', async () => {
@@ -1257,16 +1346,17 @@ const _WIKI_FULL_CHARS = 300000;
                     && !confirm(`"${catName}" already has an entry named "${name}".\n\nCreate another one with the same name?`)) return;
             }
 
-            // Same fields as "+ New Entry" in the wiki editor, placed after the existing entries.
-            const entry = await API.createEntry(categoryId, {
-                name,
-                subtitle: $('sum-entry-subtitle').value.trim() || null,
-                extra_props: {},
-                sort_order: existing.reduce((m, e) => Math.max(m, e.sort_order ?? 0), -1) + 1,
-            });
             // The entry name is already the page title, so drop a matching top heading from the body.
             const blocks = mdToBlocks(job.final_md);
             if (blocks[0]?.type === 'heading_2' && titleOf(job.final_md)) blocks.shift();
+            const id = crypto.randomUUID(), subtitle = $('sum-entry-subtitle').value.trim() || null;
+            await snapshot({ kind: 'create', card: null, entry_id: id, entry_name: name, entry_subtitle: subtitle, after_blocks: blocks });
+            // Same fields as "+ New Entry" in the wiki editor, placed after the existing entries.
+            const entry = await API.createEntry(categoryId, {
+                id, name, subtitle,
+                extra_props: {},
+                sort_order: existing.reduce((m, e) => Math.max(m, e.sort_order ?? 0), -1) + 1,
+            });
             await API.saveBlocks(entry.id, blocks);
 
             const url = `wiki.html?campaign=${encodeURIComponent(campaign.name)}&category=${encodeURIComponent(catName)}&entry=${entry.id}`;
@@ -1306,7 +1396,7 @@ const _WIKI_FULL_CHARS = 300000;
         const b = p.page ? baseOf(p) : null;
         const title = b ? `${esc(b.name)} <span class="sum-hint">· ${esc(b.category)}</span>`
             : p.page ? `Unknown page ${esc(p.page)}` : `New page <span class="sum-hint">· ${esc(p.new_name)}</span>`;
-        if (done) return `<div class="sum-question"><h3>${title}</h3><p>${done.status === 'published' ? '✓ Published' : 'Skipped'}</p></div>`;
+        if (done) return `<div class="sum-question"><h3>${title}</h3><p>${{ published: '✓ Published', undone: 'Published, then undone' }[done.status] || 'Skipped'}</p></div>`;
         if (p.page && !b) {
             return `<div class="sum-question" data-card="${i}"><h3>${title}</h3><p class="login-error">Claude referred to a page that wasn't sent. Skip it.</p>
                 <div class="sum-actions"><button type="button" class="sum-secondary" data-act="skip">Skip</button></div></div>`;
@@ -1337,7 +1427,7 @@ const _WIKI_FULL_CHARS = 300000;
                 <label class="sum-hint">Add a line after line <input type="number" class="sum-add-at" min="0" max="${lines}" value="${lines}"></label>
                 <button type="button" class="sum-secondary" data-act="add">Add a line</button></div>` : ''}
             <div class="sum-actions">
-                <button type="button" data-act="publish">Publish this page</button>
+                <button type="button" data-act="publish">Publish this page to ${esc(campaign.name)}</button>
                 <button type="button" class="sum-secondary" data-act="skip">Skip this page</button>
             </div>
             <p class="sum-hint sum-page-msg" hidden></p>
@@ -1410,6 +1500,12 @@ const _WIKI_FULL_CHARS = 300000;
         if (e.target.classList.contains('sum-np-cat')) e.target.closest('.login-field').querySelector('.sum-np-newcat').hidden = e.target.value !== '__new__';
     });
 
+    // Every wiki write of a run goes through here first: no undo copy, no write.
+    async function snapshot(fields) {
+        if (job.campaign_id !== campaign?.id) throw new Error('This run belongs to another campaign. Reload the page.');
+        await API.addPageSnapshot({ job_id: job.id, ...fields });
+    }
+
     // Publishes the ticked changes of one page. Returns false if the editor backed out.
     // p.written_to / p.created_id make a retry after a failure part way safe: the page is
     // never written twice and a new page is never created twice.
@@ -1434,6 +1530,7 @@ const _WIKI_FULL_CHARS = 300000;
                 throw new Error('Not published. Fix or untick these changes first: '
                     + r.conflicts.map(c => `change ${idxs[c] + 1}: ${r.reasons[c]}`).join('; '));
             }
+            await snapshot({ kind: 'edit', card: i, entry_id: b.id, entry_name: b.name, before_blocks: rows, after_blocks: r.blocks });
             await API.saveBlocksSafe(b.id, r.blocks);
             p.written_to = b.id;
         } else {
@@ -1443,6 +1540,8 @@ const _WIKI_FULL_CHARS = 300000;
             if (mergeId) {
                 const rows = await API.getEntryBlockRows(mergeId);
                 const blocks = [...rows, ...mdToBlocks(text)];
+                await snapshot({ kind: 'edit', card: i, entry_id: mergeId, entry_name: campEntries.find(e => e.id === mergeId)?.name || p.new_name,
+                    before_blocks: rows, after_blocks: blocks });
                 await API.saveBlocksSafe(mergeId, blocks);
                 p.written_to = mergeId;
                 // Appending at the end shifts no line numbers, so that page's own card stays publishable.
@@ -1451,8 +1550,8 @@ const _WIKI_FULL_CHARS = 300000;
             } else {
                 let entryId = p.created_id;
                 let catId = p.created_category;
+                const name = p.new_name.trim(), subtitle = p.new_subtitle.trim() || null;
                 if (!entryId) {
-                    const name = p.new_name.trim();
                     if (!name) throw new Error('Give the new page a name.');
                     if (campEntries.some(e => e.name.trim().toLowerCase() === name.toLowerCase())
                         && !confirm(`A page named "${name}" already exists.\n\nCreate another one with the same name?`)) return false;
@@ -1460,18 +1559,23 @@ const _WIKI_FULL_CHARS = 300000;
                     const cat = campCats.find(c => c.id === catId0);
                     if (!cat) throw new Error('Pick a category for the new page.');
                     catId = cat.id;
-                    const existing = await API.getEntries(cat.id);
-                    const entry = await API.createEntry(cat.id, {
-                        name, subtitle: p.new_subtitle.trim() || null, extra_props: {},
-                        sort_order: existing.reduce((m, e) => Math.max(m, e.sort_order ?? 0), -1) + 1,
-                    });
-                    entryId = p.created_id = entry.id;
-                    p.created_category = cat.id;
-                    campEntries.push({ id: entry.id, name, category_id: cat.id });
                 }
                 // Copy the layout of the category's first page that has one (e.g. a professor template).
                 const donor = (await API.getWikiPages([catId])).find(x => x.id !== entryId && WikiText.hasLayout(x.blocks));
-                await API.saveBlocks(entryId, donor ? WikiText.fromTemplate(donor.blocks, text) : mdToBlocks(text));   // brand-new page: nothing to lose
+                const blocks = donor ? WikiText.fromTemplate(donor.blocks, text) : mdToBlocks(text);
+                const id = entryId || crypto.randomUUID();
+                await snapshot({ kind: 'create', card: i, entry_id: id, entry_name: name, entry_subtitle: subtitle, after_blocks: blocks });
+                if (!entryId) {
+                    const existing = await API.getEntries(catId);
+                    await API.createEntry(catId, {
+                        id, name, subtitle, extra_props: {},
+                        sort_order: existing.reduce((m, e) => Math.max(m, e.sort_order ?? 0), -1) + 1,
+                    });
+                    entryId = p.created_id = id;
+                    p.created_category = catId;
+                    campEntries.push({ id, name, category_id: catId });
+                }
+                await API.saveBlocks(entryId, blocks);   // brand-new page: nothing to lose
                 p.written_to = entryId;
             }
         }
@@ -1532,7 +1636,7 @@ const _WIKI_FULL_CHARS = 300000;
         const todo = (job.page_edits || []).map((_, i) => i).filter(i => !pageDone(i)
             && $('sum-pages-list').querySelector(`#sum-page-edits-${i} input[type="checkbox"]:checked`));
         if (!todo.length) { note('sum-pages-msg', 'Nothing ticked is waiting to be published.', true); return; }
-        if (!confirm(`Publish the ticked changes on ${todo.length} page${todo.length === 1 ? '' : 's'} to the public wiki?`)) return;
+        if (!confirm(`Publish the ticked changes on ${todo.length} page${todo.length === 1 ? '' : 's'} to the public "${campaign.name}" wiki?`)) return;
         let ok = 0, failed = 0;
         for (const i of todo) {
             const card = $('sum-pages-list').querySelector(`[data-card="${i}"]`);
@@ -1605,8 +1709,8 @@ const _WIKI_FULL_CHARS = 300000;
         d.dataset.loaded = '1';
         const r = historyRuns.find(x => x.id === d.dataset.run), box = d.querySelector('.sum-history-log');
         const usage = historyUsage.filter(x => x.job_id === r.id);
-        let log;
-        try { log = await API.getRunLog(r.id); } catch (err) { box.innerHTML = `<p class="login-error">${esc(err.message)}</p>`; d.dataset.loaded = ''; return; }
+        let log, snaps;
+        try { [log, snaps] = await Promise.all([API.getRunLog(r.id), API.getPageSnapshots(r.id)]); } catch (err) { box.innerHTML = `<p class="login-error">${esc(err.message)}</p>`; d.dataset.loaded = ''; return; }
         const edits = r.page_edits || [], applied = r.wiki_applied || {};
         const n = s => edits.filter((_, i) => s === 'pending' ? !applied[i] : applied[i]?.status === s).length;
         box.innerHTML = `${r.error ? `<p class="login-error">${esc(r.error)}</p>` : ''}
@@ -1615,7 +1719,9 @@ const _WIKI_FULL_CHARS = 300000;
             ${usage.length ? `<pre>${esc(usage.map(u => `${u.custom_id || u.kind} ${u.model} ${u.stop_reason || ''} in ${u.input_tokens} out ${u.output_tokens} ${money(Number(u.cost_usd || 0))}`).join('\n'))}</pre>` : ''}
             <pre>${esc(log.map(l => `${new Date(l.created_at).toLocaleTimeString()} ${l.event} ${JSON.stringify(l.data).slice(0, 300)}`).join('\n') || 'No events logged.')}</pre>
             <div class="sum-actions"><button type="button" class="sum-secondary" data-act="copy">Copy report for Claude</button>
-            <label class="sum-hint"><input type="checkbox" class="sum-history-full"> Include page edits text</label></div>`;
+            <label class="sum-hint"><input type="checkbox" class="sum-history-full"> Include page edits text</label></div>
+            ${snaps.length ? `<div class="sum-actions"><button type="button" class="sum-danger" data-act="undo">Undo this run (${new Set(snaps.map(s => s.entry_id)).size} wiki pages)</button></div>` : ''}
+            <p class="sum-hint sum-undo-msg" hidden></p>`;
         d._report = full => JSON.stringify(runReport(r, usage, log, full), null, 2);
     }, true);
 
@@ -1630,15 +1736,62 @@ const _WIKI_FULL_CHARS = 300000;
         setTimeout(() => { btn.textContent = 'Copy report for Claude'; }, 1500);
     });
 
+    // Undo: newest write first, so a page written twice goes back step by step. Pages edited
+    // since the run are left alone and listed.
+    async function undoRun(r, say) {
+        const snaps = await API.getPageSnapshots(r.id);
+        const list = kind => [...new Set(snaps.filter(s => s.kind === kind).map(s => s.entry_name))].map(n => '  ' + n).join('\n');
+        const made = list('create'), edited = list('edit');
+        if (!confirm(`Undo this run on the public "${campaign.name}" wiki?`
+            + (made ? `\n\nPages it created are deleted:\n${made}` : '') + (edited ? `\n\nPages it edited go back to how they were:\n${edited}` : '')
+            + '\n\nPages edited since the run are left alone. Close any open wiki editor tabs first.')) return false;
+        const undone = new Set(), kept = new Set(), failed = [];
+        let recapGone = null;
+        for (const s of snaps) {
+            say(`Undoing ${s.entry_name}…`);
+            try {
+                const action = kept.has(s.entry_id) ? 'changed' : SummarizerEdits.undoAction(s, await API.getLiveEntry(s.entry_id));
+                if (action === 'changed') { kept.add(s.entry_id); failed.push(`${s.entry_name}: edited or deleted since`); continue; }
+                if (action === 'delete') await API.deleteEntry(s.entry_id);
+                if (action === 'restore') await API.saveBlocksSafe(s.entry_id, s.before_blocks);
+                await API.markSnapshotUndone(s.id);
+                if (s.card === null) recapGone = s.entry_id; else undone.add(s.card);
+            } catch (e) { kept.add(s.entry_id); failed.push(`${s.entry_name}: ${e.message}`); }
+        }
+        const fresh = await API.getSummaryJob(r.id);
+        const applied = { ...(fresh.wiki_applied || {}) };
+        for (const i of undone) if (applied[i]) applied[i] = { status: 'undone', at: new Date().toISOString() };
+        const saved = await API.updateSummaryJob(r.id, {
+            wiki_applied: applied, ...(recapGone && fresh.wiki_entry_url?.includes(recapGone) ? { wiki_entry_url: null } : {}),
+        });
+        Object.assign(r, { wiki_applied: saved.wiki_applied, wiki_entry_url: saved.wiki_entry_url });
+        if (job?.id === r.id) { job = saved; render(); }
+        API.logRunEvent(r.id, 'undo', { writes: snaps.length, failed });
+        say((failed.length ? `Undone, except: ${[...new Set(failed)].join('; ')}. Fix these by hand in the wiki.` : 'Undone.')
+            + ' If you saved private notes from this run, restore them with "Load this version" in Private notes. Categories the run added stay.', failed.length > 0);
+        return true;
+    }
+
+    $('sum-history-list').addEventListener('click', async e => {
+        const btn = e.target.closest('[data-act="undo"]');
+        if (!btn) return;
+        const d = btn.closest('details'), msg = d.querySelector('.sum-undo-msg');
+        const say = (t, bad) => { msg.textContent = t; msg.hidden = !t; msg.classList.toggle('login-error', !!bad); };
+        btn.disabled = true;
+        try { if (await undoRun(historyRuns.find(x => x.id === d.dataset.run), say)) btn.hidden = true; }
+        catch (err) { say(err.message, true); }
+        finally { btn.disabled = false; }
+    });
+
     guarded($('sum-history-open'), openHistory);
 
-    // ── Hidden tools: Import into wiki and Run history ────────────────────────
-    // Hidden by default. Ctrl+Alt+Shift+O on this page shows or hides them, and the
-    // choice is remembered in this browser only. ponytail: hides the buttons only; the
+    // ── Hidden tool: Import into wiki ─────────────────────────────────────────
+    // Hidden by default. Ctrl+Alt+Shift+O on this page shows or hides it, and the
+    // choice is remembered in this browser only. ponytail: hides the button only; the
     // worker still accepts imports from any editor (lock it there if that ever matters).
     const _TOOLS_KEY = 'ppastel-summarizer-tools';
     const toolsOn = () => { try { return localStorage.getItem(_TOOLS_KEY) === '1'; } catch { return false; } };
-    const applyTools = () => { const on = toolsOn(); $('sum-ref-import').hidden = !on; $('sum-history-open').hidden = !on; };
+    const applyTools = () => { const on = toolsOn(); $('sum-ref-import').hidden = !on; };
     document.addEventListener('keydown', e => {
         if (!(e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyO')) return;
         e.preventDefault();

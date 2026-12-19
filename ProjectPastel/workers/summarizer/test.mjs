@@ -194,3 +194,26 @@ assert.equal(SE.mentioned('Professor Wit', 'a witty remark'), false);
 assert.equal(SE.mentioned('The Doctor', 'then the doctor came'), true);         // only stop words: whole-name match
 assert.equal(SE.mentioned('The Doctor', 'a doctor came'), false);
 console.log('big inputs ok');
+// ── Wrong-campaign check and undo (summarizer-edits.js) ────────────────────
+const nm = [...['Havelock', 'Rosalind', 'Thornwick', 'Mirabel', 'Quillon', 'Silver Tower'].map(name => ({ campaign_id: 'A', name })),
+    ...['Drusk', 'Vashti', 'Silver Coast'].map(name => ({ campaign_id: 'B', name }))];
+const said = "havelock met rosalind's friend Thornwick, MIRABEL and quillon at the silver gate";
+assert.deepEqual(SE.wrongCampaign(said, nm, 'B'), { best: 'A', score: 5, current: 0 });   // "silver" is in both: not counted
+assert.equal(SE.wrongCampaign(said, nm, 'A'), null);
+assert.equal(SE.wrongCampaign('havelock and rosalind', nm, 'B'), null);                  // too little to go on
+assert.equal(SE.wrongCampaign(said, nm, 'new-campaign').best, 'A');
+
+const bl = (...t) => t.map((html, i) => ({ id: 'r' + i, type: 'paragraph', content: { html, a: 1 } }));
+const edit = { kind: 'edit', before_blocks: bl('old'), after_blocks: bl('old', 'new') };
+assert.equal(SE.undoAction(edit, { blocks: [{ type: 'paragraph', content: { a: 1, html: 'old' } }, { type: 'paragraph', content: { a: 1, html: 'new' } }] }), 'restore');   // key order and ids don't matter
+assert.equal(SE.undoAction(edit, { blocks: bl('old') }), 'done');
+assert.equal(SE.undoAction(edit, { blocks: bl('old', 'new', 'mine') }), 'changed');
+assert.equal(SE.undoAction(edit, null), 'changed');
+const made = { kind: 'create', entry_name: 'Rose', entry_subtitle: null, after_blocks: bl('x') };
+const live = { name: 'Rose', subtitle: null, extra_props: {}, blocks: bl('x') };
+assert.equal(SE.undoAction(made, live), 'delete');
+assert.equal(SE.undoAction(made, { ...live, blocks: [] }), 'delete');
+assert.equal(SE.undoAction(made, { ...live, blocks: bl('x', 'mine') }), 'changed');
+assert.equal(SE.undoAction(made, { ...live, profile_image: 'u' }), 'changed');
+assert.equal(SE.undoAction(made, null), 'done');
+console.log('campaign check and undo ok');

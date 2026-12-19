@@ -42,7 +42,7 @@
                         <button id="sum-cats-all" type="button" class="sum-secondary">Select all</button>
                         <button id="sum-cats-none" type="button" class="sum-secondary">None</button>
                     </span>
-                    <button id="sum-history-open" type="button" class="sum-secondary" hidden>Run history</button>
+                    <button id="sum-history-open" type="button" class="sum-secondary">Run history</button>
                 </div>
                 <p class="sum-hint">Session recap categories are never included. Claude only proposes changes; nothing is published until you review it.</p>
                 <p id="sum-cats-msg" class="sum-hint" hidden></p>
@@ -88,6 +88,13 @@
                 </label>
             </fieldset>
             <p id="sum-input-err" class="login-error" hidden></p>
+            <div id="sum-camp-warn" class="sum-question" role="alert" hidden>
+                <p id="sum-camp-warn-text" class="login-error"></p>
+                <div class="sum-actions">
+                    <button id="sum-camp-switch" type="button">Switch campaign</button>
+                    <button id="sum-camp-keep" type="button" class="sum-secondary">Summarize anyway</button>
+                </div>
+            </div>
             <button id="sum-run" type="button">Summarize</button>
         </section>
 
@@ -120,6 +127,14 @@
         <!-- Step 2 -->
         <section id="sum-step-clarify" class="sum-panel" hidden>
             <h2>2 · Questions (<span id="sum-clarify-count">0</span>)</h2>
+            <div id="sum-check" class="sum-question" role="alert" hidden>
+                <p id="sum-check-text" class="login-error"></p>
+                <label id="sum-check-ack-row" class="sum-ack">
+                    <input id="sum-check-ack" type="checkbox">
+                    <span id="sum-check-ack-text"></span>
+                </label>
+                <div class="sum-actions"><button id="sum-check-move" type="button" hidden>Start over in the other campaign</button></div>
+            </div>
             <p>Claude wasn't sure about these parts of the transcript. Answer what you can — answers save as you type.</p>
             <div id="sum-questions"></div>
             <p id="sum-clarify-err" class="login-error" hidden></p>
@@ -290,7 +305,7 @@
             <h2 id="sum-history-title">Run history</h2>
             <button id="sum-history-close" type="button" class="sum-secondary" aria-label="Close">✕</button>
         </header>
-        <p class="sum-hint">Every summarizer run for this campaign, newest first. Open one to see what happened, then use Copy report to send it to Claude for review.</p>
+        <p class="sum-hint">Every summarizer run for this campaign, newest first. Open one to see what happened or to undo what it published to the wiki.</p>
         <div id="sum-history-list" class="sum-dialog-scroll"></div>
     </dialog>
 
@@ -313,11 +328,11 @@
     </dialog>
 
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <script src="scripts/api-client.js?v=20261213d"></script>
+    <script src="scripts/api-client.js?v=20261218a"></script>
     <script src="scripts/auth.js?v=20261123b"></script>
-    <script src="scripts/summarizer-edits.js?v=20261213a"></script>
+    <script src="scripts/summarizer-edits.js?v=20261218a"></script>
     <script src="scripts/transcript-clean.js?v=20261124b"></script>
     <script src="scripts/wiki-text.js?v=20261213e"></script>
-    <script src="scripts/summarizer.js?v=20261213e"></script>
+    <script src="scripts/summarizer.js?v=20261218a"></script>
 </body>
 </html>

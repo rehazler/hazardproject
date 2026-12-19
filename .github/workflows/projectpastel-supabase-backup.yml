@@ -29,19 +29,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.PROJECTPASTEL_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.PROJECTPASTEL_SUPABASE_ANON_KEY }}
         run: |
-          DATE=$(date -u +%Y-%m-%d)
-          DIR="ProjectPastel/backups/$DATE"
-          mkdir -p "$DIR"
-
-          for TABLE in campaigns categories entries blocks; do
-            curl -sf \
-              -H "apikey: $SUPABASE_ANON_KEY" \
-              -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
-              "$SUPABASE_URL/rest/v1/$TABLE?select=*" \
-              -o "$DIR/$TABLE.json" \
-              || { echo "ERROR: failed to fetch $TABLE"; exit 1; }
-            echo "Fetched $TABLE → $DIR/$TABLE.json"
-          done
+          python3 .github/scripts/projectpastel_backup.py "ProjectPastel/backups/$(date -u +%Y-%m-%d)"
 
       - name: Commit backup
         run: |

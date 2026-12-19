@@ -17,6 +17,7 @@
 //   BILLING_CYCLE_DAY   day of month the Max plan renews (credits refresh), e.g. 14
 //
 // Routes (all POST, all require the editor's Supabase Bearer token):
+//             draft also takes campaign (name) and other_campaigns ([name]) for the campaign_match check
 //   /usage    {}                                   -> { percent, resetsOn }
 //   /submit   { stage: 'draft',  model, transcript, notes, wiki, categories, fallback? }
 //             { stage: 'final',  model, transcript, notes, wiki, categories, draft, answers, fallback? }
@@ -86,6 +87,26 @@ const PAGE_RULES = `How to update wiki pages (page_edits):
 - Prefer insert_after and append. Use replace only for a line that is now wrong (e.g. a status change), and delete only for a line that is false. Replacing a line drops any link or colour formatting on it.
 - Pages are public: write in-world facts only, never notes about the transcript or the recording.
 - Each edit's reason is shown to the DM: say what the session (or the doc) showed.`;
+
+// Asked for in the draft, before any wiki change exists. The page holds the run on 'mismatch'.
+const CAMPAIGN_MATCH = {
+    type: 'object',
+    properties: {
+        verdict: { type: 'string', enum: ['match', 'unsure', 'mismatch'] },
+        likely_campaign: { type: 'string', description: 'On a mismatch: the exact name from the other campaigns list if one clearly fits, else empty.' },
+        reason: { type: 'string', description: 'One or two short sentences for the DM naming the evidence.' },
+    },
+    required: ['verdict', 'likely_campaign', 'reason'],
+    additionalProperties: false,
+};
+
+const campaignCheck = body => `The editor filed this transcript under the campaign "${body.campaign}". `
+    + `Their other campaigns: ${(Array.isArray(body.other_campaigns) ? body.other_campaigns : []).map(String).join('; ') || '(none)'}.\n`
+    + 'Editors sometimes pick the wrong campaign, which would mix two campaigns\' wikis, so first fill in campaign_match by comparing the transcript with this campaign\'s wiki page names and private notes:\n'
+    + '- "match": the player characters or several established names, places or plot threads appear (allow for misheard spellings).\n'
+    + '- "mismatch": there is positive evidence of a different game, such as a different party, setting or system, or the name of another campaign, and the established names are absent.\n'
+    + '- "unsure": too little to compare, e.g. the wiki has few or no pages yet. New NPCs or places alone are normal and never a mismatch.\n'
+    + 'Write the summary and clarifications as usual whatever the verdict.';
 
 const DRAFT_SCHEMA = {
     type: 'object',
@@ -295,10 +316,16 @@ function messageParams(body) {
     const content = [{ type: 'text', text: `<transcript>\n${body.transcript.trim()}\n</transcript>` }];
     let schema;
     if (body.stage === 'draft') {
-        schema = DRAFT_SCHEMA;
+        // An older cached page sends no campaign name and ignores the check.
+        schema = body.campaign ? {
+            ...DRAFT_SCHEMA,
+            properties: { campaign_match: CAMPAIGN_MATCH, ...DRAFT_SCHEMA.properties },
+            required: ['campaign_match', ...DRAFT_SCHEMA.required],
+        } : DRAFT_SCHEMA;
         content.push(
             { type: 'text', text: notes ? `<private_notes>\n${notes}\n</private_notes>` : '<private_notes>(none yet)</private_notes>' },
             { type: 'text', text: wikiBlock(wiki, false) },
+            ...(body.campaign ? [{ type: 'text', text: campaignCheck(body) }] : []),
             { type: 'text', text: 'Summarize this session following the skill (skip Step 6). Use the wiki page names and the private notes as the name authority. Return the summary and every clarification you need from the DM.' },
         );
     } else {

@@ -385,6 +385,35 @@ const API = {
         return data;
     },
 
+    // ── Undo data of a run (summary_page_snapshots, migration v10) ────────────
+
+    // Throws on failure: a page that can't be snapshotted must not be written.
+    async addPageSnapshot(fields) {
+        const { error } = await _sb.from('summary_page_snapshots').insert(fields);
+        if (error) throw new Error('Not published: the undo copy could not be saved (' + error.message + ').');
+    },
+
+    // Writes of a run that are not undone yet, newest first (the order to undo them in).
+    async getPageSnapshots(jobId) {
+        const { data, error } = await _sb.from('summary_page_snapshots').select('*')
+            .eq('job_id', jobId).is('undone_at', null).order('id', { ascending: false });
+        if (error) throw new Error(error.message);
+        return data;
+    },
+
+    async markSnapshotUndone(id) {
+        const { error } = await _sb.from('summary_page_snapshots').update({ undone_at: new Date().toISOString() }).eq('id', id);
+        if (error) throw new Error(error.message);
+    },
+
+    // The page as it is now, uncached, or null if it was deleted.
+    async getLiveEntry(id) {
+        const { data, error } = await _sb.from('entries')
+            .select('id, name, subtitle, profile_image, banner_image, extra_props').eq('id', id).maybeSingle();
+        if (error) throw new Error(error.message);
+        return data && { ...data, blocks: await this.getEntryBlockRows(id) };
+    },
+
     async getRunLog(jobId) {
         const { data, error } = await _sb.from('summary_run_log').select('created_at, event, data').eq('job_id', jobId).order('id');
         if (error) throw new Error(error.message);
@@ -447,6 +476,18 @@ const API = {
             .eq('categories.campaign_id', campaignId).order('name');
         if (error) throw new Error(error.message);
         return data.map(({ categories: _, ...e }) => e);
+    },
+
+    // Every wiki page name of every campaign: [{ campaign_id, category, name }] (wrong-campaign check).
+    async getAllEntryNames() {
+        const out = [];
+        for (let from = 0; ; from += 1000) {
+            const { data, error } = await _sb
+                .from('entries').select('name, categories!inner(name, campaign_id)').order('id').range(from, from + 999);
+            if (error) throw new Error(error.message);
+            out.push(...data.map(e => ({ campaign_id: e.categories.campaign_id, category: e.categories.name, name: e.name })));
+            if (data.length < 1000) return out;
+        }
     },
 
     async getEntryBlockRows(entryId) {

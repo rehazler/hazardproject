@@ -148,7 +148,58 @@ const SummarizerEdits = (() => {
         return words.some(w => new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`).test(hay));
     }
 
-    return { number, apply, splitDoc, mergeSections, mergePageEdits, mentioned };
+    // ── Wrong-campaign check (runs in the browser before anything is sent) ────
+
+    // Which campaign does a transcript sound like? names: [{ campaign_id, name }], every wiki
+    // page of every campaign (recaps left out). Counts the distinct name words that belong to
+    // one campaign only. Returns { best, score, current } when another campaign clearly beats
+    // the chosen one, else null.
+    // ponytail: plain word matching, blind to misheard names and to campaigns with almost no
+    // pages. Claude's own check in the draft (campaign_match) covers those.
+    function wrongCampaign(text, names, currentId) {
+        const split = s => String(s || '').toLowerCase().split(/[^a-z0-9'\u00c0-\u024f]+/).map(w => w.replace(/^'+|'s$|'+$/g, ''));
+        const owner = new Map();   // word -> campaign id, or null when several campaigns use it
+        for (const { campaign_id, name } of names) {
+            for (const w of split(name)) {
+                if (w.length < 4 || NAME_STOP.has(w)) continue;
+                owner.set(w, owner.has(w) && owner.get(w) !== campaign_id ? null : campaign_id);
+            }
+        }
+        const score = new Map();
+        for (const w of new Set(split(text))) {
+            const id = owner.get(w);
+            if (id) score.set(id, (score.get(id) || 0) + 1);
+        }
+        const current = score.get(currentId) || 0;
+        const [best, top] = [...score].filter(([id]) => id !== currentId).sort((a, b) => b[1] - a[1])[0] || [null, 0];
+        return top >= WRONG_MIN && top >= current * WRONG_RATIO ? { best, score: top, current } : null;
+    }
+    const WRONG_MIN = 5, WRONG_RATIO = 2;
+
+    // ── Undo a run ────────────────────────────────────────────────────────────
+
+    // Same content whatever the key order (Postgres jsonb reorders keys) and whatever the row ids.
+    const canon = v => Array.isArray(v) ? v.map(canon)
+        : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => [k, canon(v[k])])) : v;
+    const sameBlocks = (a, b) => JSON.stringify((a || []).map(x => [x.type, canon(x.content)]))
+        === JSON.stringify((b || []).map(x => [x.type, canon(x.content)]));
+
+    // What undoing one snapshot should do to the page as it is now (live = null: page is gone).
+    // 'restore' | 'delete' | 'done' (nothing left to undo) | 'changed' (edited since: leave it alone)
+    function undoAction(snap, live) {
+        if (snap.kind === 'create') {
+            if (!live) return 'done';
+            const untouched = live.name === snap.entry_name && (live.subtitle || null) === (snap.entry_subtitle || null)
+                && !live.profile_image && !live.banner_image && !Object.keys(live.extra_props || {}).length;
+            // No blocks: the page was made but writing its text failed.
+            return untouched && (!live.blocks.length || sameBlocks(live.blocks, snap.after_blocks)) ? 'delete' : 'changed';
+        }
+        if (!live) return 'changed';
+        if (sameBlocks(live.blocks, snap.after_blocks)) return 'restore';
+        return sameBlocks(live.blocks, snap.before_blocks) ? 'done' : 'changed';
+    }
+
+    return { number, apply, splitDoc, mergeSections, mergePageEdits, mentioned, wrongCampaign, undoAction };
 })();
 
 if (typeof module !== 'undefined') module.exports = SummarizerEdits;
